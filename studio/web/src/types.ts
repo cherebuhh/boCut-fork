@@ -317,6 +317,41 @@ export interface HealthInfo {
   free_system_gb: number;
 }
 
+export interface UpdateAsset {
+  name: string;
+  size: number;
+  url: string;
+  api_url?: string;
+  sha256?: string;
+}
+
+export interface UpdateInfo {
+  ok?: boolean;
+  error?: string;
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_name: string;
+  notes: string;
+  published_at: string;
+  asset: UpdateAsset | null;
+  install_supported: boolean;
+}
+
+export interface UpdateStatus {
+  state: "idle" | "update_available" | "up_to_date" | "downloading" | "ready" | "installing" | "error";
+  error: string;
+  downloaded: number;
+  total: number;
+  progress: number;
+  speed_bps: number;
+  file: string;
+  info: UpdateInfo | null;
+  install_supported: boolean;
+  install_root: string;
+}
+
 export interface BannerAsset {
   name: string;
   ext: string;

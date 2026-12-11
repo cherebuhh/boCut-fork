@@ -1,12 +1,31 @@
 ﻿import React, { useEffect, useState } from "react";
-import { CheckCircle2, ChevronDown, Cpu, Eye, EyeOff, FolderUp, HardDrive, KeyRound, Loader2, LogOut, Play, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react";
+import { CheckCircle2, ChevronDown, Cpu, Download, Eye, EyeOff, FolderUp, HardDrive, KeyRound, Loader2, LogOut, PackageCheck, Play, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react";
 import { api, nativePickFile, nativePickFolder } from "../api";
-import type { CacheStats, HealthInfo, StudioSettings, ZernioAccount } from "../types";
+import type { CacheStats, HealthInfo, StudioSettings, UpdateInfo, UpdateStatus, ZernioAccount } from "../types";
 import { HelpTip } from "./HelpTip";
 
 interface Props {
   health: HealthInfo | null;
   onHealthRefresh: (refreshHw?: boolean) => Promise<void>;
+}
+
+function formatBytes(value: number): string {
+  if (!value || value < 0) return "0 Б";
+  const units = ["Б", "КБ", "МБ", "ГБ"];
+  let size = value;
+  let idx = 0;
+  while (size >= 1024 && idx < units.length - 1) {
+    size /= 1024;
+    idx += 1;
+  }
+  return `${size >= 100 || idx === 0 ? Math.round(size) : size.toFixed(1)} ${units[idx]}`;
+}
+
+function formatDate(value: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
 }
 
 const PERF_MODES: Array<{
@@ -40,6 +59,12 @@ export const SettingsView: React.FC<Props> = ({ health, onHealthRefresh }) => {
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
   const [cacheMsg, setCacheMsg] = useState("");
+  const [updInfo, setUpdInfo] = useState<UpdateInfo | null>(null);
+  const [updStatus, setUpdStatus] = useState<UpdateStatus | null>(null);
+  const [updChecking, setUpdChecking] = useState(false);
+  const [updBusy, setUpdBusy] = useState(false);
+  const [updMsg, setUpdMsg] = useState("");
+  const [updErr, setUpdErr] = useState("");
 
   const load = async () => {
     try {
@@ -54,6 +79,100 @@ export const SettingsView: React.FC<Props> = ({ health, onHealthRefresh }) => {
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .checkAppUpdate()
+      .then((info) => {
+        if (cancelled) return;
+        setUpdInfo(info);
+        if (!info.ok) setUpdErr(info.error || "Не удалось проверить обновления");
+      })
+      .catch(() => {
+        /* тихо: обновления не критичны для работы */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const updState = updStatus?.state;
+  useEffect(() => {
+    if (updState !== "downloading" && updState !== "installing") return;
+    const timer = window.setInterval(async () => {
+      try {
+        const status = await api.getAppUpdateStatus();
+        setUpdStatus(status);
+        if (status.info) setUpdInfo({ ...status.info, ok: true });
+        if (status.state === "error") {
+          setUpdErr(status.error || "Ошибка скачивания");
+        }
+      } catch {
+        /* повторим на следующем тике */
+      }
+    }, 900);
+    return () => window.clearInterval(timer);
+  }, [updState]);
+
+  const handleCheckUpdate = async () => {
+    setUpdChecking(true);
+    setUpdErr("");
+    setUpdMsg("");
+    try {
+      const info = await api.checkAppUpdate(true);
+      setUpdInfo(info);
+      if (!info.ok) {
+        setUpdErr(info.error || "Не удалось проверить обновления");
+        return;
+      }
+      setUpdMsg(
+        info.update_available
+          ? `Доступна версия ${info.latest_version}`
+          : "Установлена последняя версия"
+      );
+    } catch (e) {
+      setUpdErr((e as Error).message);
+    } finally {
+      setUpdChecking(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    setUpdBusy(true);
+    setUpdErr("");
+    setUpdMsg("Скачиваю установщик…");
+    try {
+      const status = await api.downloadAppUpdate();
+      setUpdStatus(status);
+    } catch (e) {
+      setUpdMsg("");
+      setUpdErr((e as Error).message);
+    } finally {
+      setUpdBusy(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (
+      !window.confirm(
+        "Установить обновление? Приложение закроется и запустится снова. Проекты, настройки и кэш сохранятся."
+      )
+    ) {
+      return;
+    }
+    setUpdBusy(true);
+    setUpdErr("");
+    try {
+      const res = await api.installAppUpdate();
+      setUpdMsg(res.message);
+      setUpdStatus((prev) => (prev ? { ...prev, state: "installing" } : prev));
+    } catch (e) {
+      setUpdErr((e as Error).message);
+    } finally {
+      setUpdBusy(false);
+    }
+  };
 
   if (!form) {
     return (
@@ -304,6 +423,132 @@ export const SettingsView: React.FC<Props> = ({ health, onHealthRefresh }) => {
             ))}
           </div>
         )}
+
+        {/* Обновления */}
+        <section className="rounded-xl border border-white/[0.07] bg-[#111113] p-4 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+              <PackageCheck className="w-4 h-4 text-[#F4F4F5]" />
+              Обновления
+            </h2>
+            <span className="text-[11px] text-slate-400">
+              Версия {updInfo?.current_version || health?.app_version || "—"}
+            </span>
+          </div>
+
+          <div className="rounded-xl bg-[#09090B] border border-white/[0.07] p-3 space-y-2">
+            {updInfo?.ok && updInfo.update_available ? (
+              <div className="text-xs text-slate-200">
+                <span className="font-semibold text-white">Доступна версия {updInfo.latest_version}</span>
+                {updInfo.published_at && (
+                  <span className="text-slate-400"> · {formatDate(updInfo.published_at)}</span>
+                )}
+              </div>
+            ) : (
+              <div className="text-xs text-slate-300">
+                {updInfo?.ok ? "Установлена последняя версия." : "Обновления берутся из GitHub Releases."}
+              </div>
+            )}
+
+            {updInfo?.notes && updInfo.update_available && (
+              <details className="text-[11px] text-slate-400">
+                <summary className="cursor-pointer select-none hover:text-slate-200">Что нового</summary>
+                <div className="mt-2 whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto">
+                  {updInfo.notes}
+                </div>
+              </details>
+            )}
+
+            {updStatus?.state === "downloading" && (
+              <div className="space-y-1">
+                <div className="h-1.5 rounded-full bg-[#18181B] overflow-hidden">
+                  <div
+                    className="h-full bg-[#D4D4D8] transition-all"
+                    style={{ width: `${Math.min(100, updStatus.progress || 0)}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[10px] text-slate-400">
+                  <span>
+                    {formatBytes(updStatus.downloaded)} из {formatBytes(updStatus.total)}
+                  </span>
+                  <span>
+                    {Math.round(updStatus.progress || 0)}% · {formatBytes(updStatus.speed_bps)}/с
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {updStatus?.state === "ready" && (
+              <div className="text-[11px] text-[#86EFAC]">Установщик скачан и проверен по SHA-256.</div>
+            )}
+            {updStatus?.state === "installing" && (
+              <div className="text-[11px] text-slate-200">
+                Устанавливаю… приложение закроется и перезапустится автоматически.
+              </div>
+            )}
+
+            {updErr && <div className="text-[11px] text-[#E57373]">{updErr}</div>}
+            {!updErr && updMsg && <div className="text-[11px] text-slate-300">{updMsg}</div>}
+
+            {updInfo?.ok && updInfo.update_available && !updInfo.install_supported && (
+              <div className="text-[11px] text-slate-400">
+                Автоустановка доступна только для установленной версии.{" "}
+                <a
+                  href={updInfo.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline hover:text-white"
+                >
+                  Скачать установщик вручную
+                </a>
+                .
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCheckUpdate}
+              disabled={updChecking}
+              className="px-3 py-1.5 rounded-xl bg-[#111113] border border-white/[0.07] text-xs text-slate-200 flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${updChecking ? "animate-spin" : ""}`} />
+              {updChecking ? "Проверяю…" : "Проверить обновления"}
+            </button>
+
+            {updInfo?.ok &&
+              updInfo.update_available &&
+              updInfo.asset &&
+              updStatus?.state !== "installing" &&
+              (updStatus?.state === "ready" ? (
+                <button
+                  type="button"
+                  onClick={handleInstallUpdate}
+                  disabled={updBusy}
+                  className="px-3 py-1.5 rounded-xl bg-[#18181B] hover:bg-[#222225] border border-white/[0.16] text-xs text-white flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Установить и перезапустить
+                </button>
+              ) : updStatus?.state === "downloading" ? (
+                <span className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Скачиваю обновление…
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleDownloadUpdate}
+                  disabled={updBusy}
+                  className="px-3 py-1.5 rounded-xl bg-[#18181B] hover:bg-[#222225] border border-white/[0.16] text-xs text-white flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Скачать обновление
+                </button>
+              ))}
+          </div>
+        </section>
 
         {/* Hardware & Performance Mode */}
         <section className="rounded-xl border border-white/[0.07] bg-[#111113] p-4 space-y-3">

@@ -20,6 +20,8 @@ import type {
   Streamer,
   StudioConfig,
   StudioSettings,
+  UpdateInfo,
+  UpdateStatus,
   ZernioAccount,
 } from "./types";
 
@@ -454,6 +456,13 @@ export const api = {
       body: JSON.stringify({ storage_root }),
     }),
   updateYtdlp: () => req<{ ok: boolean; version: string }>("/api/tools/update-ytdlp", { method: "POST" }),
+  checkAppUpdate: (force = false) =>
+    req<UpdateInfo>(`/api/update/check${force ? "?force=true" : ""}`),
+  getAppUpdateStatus: () => req<{ ok: boolean } & UpdateStatus>("/api/update/status"),
+  downloadAppUpdate: () =>
+    req<{ ok: boolean } & UpdateStatus>("/api/update/download", { method: "POST" }),
+  installAppUpdate: () =>
+    req<{ ok: boolean; message: string }>("/api/update/install", { method: "POST" }),
   youtubeLogin: () =>
     req<{ ok: boolean; logged_in: boolean; cookies_count: number; error?: string }>("/api/youtube/login", {
       method: "POST",

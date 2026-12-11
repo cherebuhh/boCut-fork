@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from core import ai, downloader, hardware, paths, publisher, retention_bg, runtime, source_cache, splitter, webcam_detect, youtube_auth
+from core import ai, downloader, hardware, paths, publisher, retention_bg, runtime, source_cache, splitter, updater, webcam_detect, youtube_auth
 from core.transcriber import KARAOKE_ACCENTS, SUBTITLE_FONTS
 from studio.server import auth as server_auth
 from studio.server import live, scheduler, streamers
@@ -202,6 +202,7 @@ def create_app(
     poller = streamers.StreamerPoller(studio_db, manager)
     live_poller = live.LiveSessionPoller(studio_db, manager)
     live_hotkey = live.create_hotkey(studio_db)
+    update_manager = updater.UpdateManager()
     dist_dir = web_dist if web_dist is not None else WEB_DIST_DIR
     resolved_token = server_auth.resolve_api_token(api_token)
     eff_port = server_port
@@ -288,6 +289,7 @@ def create_app(
     app.state.streamer_poller = poller
     app.state.live_poller = live_poller
     app.state.live_hotkey = live_hotkey
+    app.state.update_manager = update_manager
     app.state.bot_proc = None
     app.state.bot_log = None
 
@@ -1687,6 +1689,46 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)[-400:])
         return {"ok": True, "version": ver}
+
+    # --------------------------------------------------------------- updates
+    @app.get("/api/update/check")
+    def update_check(force: bool = False) -> dict:
+        try:
+            info = update_manager.check(force=force)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "error": str(exc) or "Не удалось проверить обновления.",
+                "current_version": runtime.APP_VERSION,
+                "latest_version": "",
+                "update_available": False,
+                "release_url": updater.RELEASES_URL,
+                "release_name": "",
+                "notes": "",
+                "published_at": "",
+                "asset": None,
+                "install_supported": updater.install_supported(),
+            }
+        return {"ok": True, **info}
+
+    @app.get("/api/update/status")
+    def update_status() -> dict:
+        return {"ok": True, **update_manager.snapshot()}
+
+    @app.post("/api/update/download")
+    def update_download() -> dict:
+        try:
+            status = update_manager.start_download()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc) or "Не удалось начать скачивание.")
+        return {"ok": True, **status}
+
+    @app.post("/api/update/install")
+    def update_install() -> dict:
+        try:
+            return update_manager.install()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc) or "Не удалось запустить установку.")
 
     @app.post("/api/youtube/login")
     def youtube_login() -> dict:

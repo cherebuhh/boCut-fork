@@ -47,6 +47,41 @@ class TestStudioApi(unittest.TestCase):
         self.assertIn("ffmpeg_ok", data)
         self.assertIn("js_runtime", data)
 
+    def test_update_check_and_status(self):
+        fake_info = {
+            "current_version": "1.1.6",
+            "latest_version": "1.1.7",
+            "update_available": True,
+            "release_url": "https://github.com/cherebuhh/boCut-fork/releases/tag/v1.1.7",
+            "release_name": "boCut Studio 1.1.7",
+            "notes": "Что нового",
+            "published_at": "2026-12-12T10:00:00Z",
+            "asset": {
+                "name": "boCut-Setup-1.1.7.exe",
+                "size": 765813698,
+                "url": "https://github.com/cherebuhh/boCut-fork/releases/download/v1.1.7/boCut-Setup-1.1.7.exe",
+                "api_url": "https://api.github.com/repos/cherebuhh/boCut-fork/releases/assets/1",
+                "sha256": "ab" * 32,
+            },
+            "install_supported": False,
+        }
+        with mock.patch.object(studio_app.updater, "check_for_update", return_value=fake_info):
+            resp = self.client.get("/api/update/check")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["latest_version"], "1.1.7")
+        self.assertTrue(data["update_available"])
+
+        status = self.client.get("/api/update/status").json()
+        self.assertEqual(status["state"], "update_available")
+        self.assertEqual(status["info"]["latest_version"], "1.1.7")
+
+    def test_update_download_requires_check(self):
+        resp = self.client.post("/api/update/download")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("проверьте", resp.json()["detail"].lower())
+
     def test_project_and_clips_with_words_json(self):
         vid = self.tmp / "sample.mp4"
         vid.write_bytes(b"0" * 100)
