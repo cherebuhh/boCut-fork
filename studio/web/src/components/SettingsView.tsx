@@ -105,7 +105,11 @@ export const SettingsView: React.FC<Props> = ({ health, onHealthRefresh }) => {
         const status = await api.getAppUpdateStatus();
         setUpdStatus(status);
         if (status.info) setUpdInfo({ ...status.info, ok: true });
+        if (status.state === "ready") {
+          setUpdMsg("");
+        }
         if (status.state === "error") {
+          setUpdMsg("");
           setUpdErr(status.error || "Ошибка скачивания");
         }
       } catch {
