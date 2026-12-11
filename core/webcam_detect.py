@@ -294,9 +294,12 @@ def detect_webcam_local(frames: list[np.ndarray]) -> dict | None:
 def _probe_timestamps(duration: float, count: int, base_time: float | None = None) -> list[float]:
     count = max(1, count)
     if base_time is not None:
-        start = max(0.0, base_time)
+        start = max(0.0, float(base_time))
         step = 15.0
         if duration > 0:
+            # «Другой кадр» прибавляет время: на коротком фрагменте заворачиваем,
+            # иначе все запросы упирались бы в последний кадр.
+            start = start % max(1.0, duration)
             return [min(max(0.0, duration - 1.0), start + i * step) for i in range(count)]
         return [start + i * step for i in range(count)]
 

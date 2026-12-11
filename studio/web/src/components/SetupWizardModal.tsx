@@ -497,7 +497,7 @@ export const SetupWizardModal: React.FC<Props> = ({
                         <input
                           type="range"
                           min={120}
-                          max={850}
+                          max={1680}
                           step={10}
                           value={draft.sub_margin_v}
                           onChange={(e) => patch({ sub_margin_v: Number(e.target.value) })}

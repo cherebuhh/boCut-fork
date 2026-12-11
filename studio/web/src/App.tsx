@@ -4,6 +4,7 @@ import { BatchReelsModal } from "./components/BatchReelsModal";
 import { ClipEditorModal } from "./components/ClipEditorModal";
 import { ClipPlayerModal } from "./components/ClipPlayerModal";
 import { ClipsGrid } from "./components/ClipsGrid";
+import { LiveView } from "./components/LiveView";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { ProjectsView } from "./components/ProjectsView";
 import { PublishModal } from "./components/PublishModal";
@@ -238,6 +239,19 @@ export default function App() {
       setSource("");
       setAudioTracks([]);
     }
+  };
+
+  // Область вебки — глобальная настройка проекта: сохраняем её на сервере,
+  // чтобы перерендер и мастер настроек брали свежий выбор, а не старый снапшот.
+  const persistWebcamRegion = (region: StudioConfig["webcam_region"]) => {
+    const pid = activeProject?.id;
+    if (!pid) return;
+    void api
+      .patchProjectConfig(pid, { webcam_region: region, webcam_locked: true })
+      .then((res) => {
+        setActiveProject((prev) => (prev && prev.id === res.project.id ? res.project : prev));
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
@@ -498,6 +512,7 @@ export default function App() {
       }
       if (res.found && res.bbox) {
         patchConfig({ webcam_region: res.bbox, webcam_locked: true });
+        persistWebcamRegion(res.bbox);
         const srcTxt = res.source === "local" ? "локально (OpenCV)" : "Qwen-VL";
         setWebcamStatus(`Найдено (${srcTxt}): ${res.bbox.map((v) => v.toFixed(2)).join(", ")}`);
       } else {
@@ -752,6 +767,20 @@ export default function App() {
         />
       )}
 
+      {tab === "live" && (
+        <LiveView
+          currentConfig={config}
+          onProjectQueued={(proj) => {
+            void refreshProjects();
+            setActiveProject(proj);
+            setClips([]);
+            setProjectLogs([]);
+            setSelectedClipId(null);
+            setTab("studio");
+          }}
+        />
+      )}
+
       {tab === "streamers" && (
         <StreamersView
           presets={presets}
@@ -806,16 +835,23 @@ export default function App() {
           setPresets(res.presets);
         }}
         onLaunch={async (cfgToLaunch) => {
-          setConfig(cfgToLaunch);
+          const launchCfg = { ...cfgToLaunch };
+          // Свежий выбор вебки (в т.ч. сделанный из мастера) должен попадать
+          // в рендер, даже если в мастере остался старый снапшот настроек.
+          if (config.webcam_locked) {
+            launchCfg.webcam_region = config.webcam_region;
+            launchCfg.webcam_locked = true;
+          }
+          setConfig(launchCfg);
           if (wizardMode === "rerender" && activeProject) {
             const res = await api.rerenderAllClips(
               activeProject.id,
               selectedBatchIds.length > 0 ? selectedBatchIds : null,
-              cfgToLaunch
+              launchCfg
             );
             setBatchRerender(res.batch);
           } else {
-            await handleStartProjectWithConfig(cfgToLaunch);
+            await handleStartProjectWithConfig(launchCfg);
           }
           setWizardOpen(false);
         }}
@@ -856,6 +892,7 @@ export default function App() {
         }}
         onApply={(region, frameUrl) => {
           patchConfig({ webcam_region: region, webcam_locked: true });
+          persistWebcamRegion(region);
           if (frameUrl) setWebcamFrameUrl(frameUrl);
           setWebcamStatus(`Вебка выбрана вручную: ${region.map((v) => v.toFixed(2)).join(", ")}`);
           setWebcamPickerOpen(false);

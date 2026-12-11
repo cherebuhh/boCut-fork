@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import colorsys
 import math
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ DEFAULT_WIDTH = 1080
 DEFAULT_HEIGHT = 960
 DEFAULT_FPS = 30
 SUBSTEPS = 6
-RETENTION_PREVIEW_VERSION = "2"
+RETENTION_PREVIEW_VERSION = "3"
 
 # BGR палитра (OpenCV использует порядок B, G, R)
 _BG_COLOR = (16, 11, 10)
@@ -113,6 +114,37 @@ def _dim_bgr(color: tuple[int, int, int], scale: float) -> tuple[int, int, int]:
     )
 
 
+def _shift_hue_bgr(color: tuple[int, int, int], degrees: float) -> tuple[int, int, int]:
+    """Сдвиг оттенка BGR-цвета (без изменения насыщенности/яркости)."""
+    b, g, r = (max(0, min(255, int(c))) / 255.0 for c in color)
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    h = (h + float(degrees) / 360.0) % 1.0
+    r2, g2, b2 = colorsys.hsv_to_rgb(h, s, v)
+    return (
+        max(0, min(255, int(round(b2 * 255)))),
+        max(0, min(255, int(round(g2 * 255)))),
+        max(0, min(255, int(round(r2 * 255)))),
+    )
+
+
+def _make_palette(rng: np.random.Generator) -> tuple[tuple[int, int, int], ...]:
+    """Палитра конкретного клипа: другой порядок цветов + сдвиг оттенка."""
+    base = list(_NEON_BGR)
+    order = [int(i) for i in rng.permutation(len(base))]
+    hue = float(rng.uniform(-36.0, 36.0))
+    gain = float(rng.uniform(0.92, 1.10))
+    out: list[tuple[int, int, int]] = []
+    for idx in order:
+        c = _shift_hue_bgr(base[idx], hue)
+        out.append(tuple(max(0, min(255, int(round(v * gain)))) for v in c))  # type: ignore[misc]
+    return tuple(out)
+
+
+def clip_seed_for_start(value: float | int) -> int:
+    """Стабильный seed из времени начала клипа (одинаков при первом рендере и перерендере)."""
+    return int(round(float(value) * 1000.0)) & 0x7FFFFFFF
+
+
 def _norm_angle(a: float) -> float:
     return a % (2.0 * math.pi)
 
@@ -193,7 +225,11 @@ class _BaseSim:
         self.unit = min(self.w, self.h)
         # Единый коэффициент масштабирования относительно эталонного холста 1000px
         self.s = self.unit / 1000.0
+        self.seed = int(seed)
         self.rng = np.random.default_rng(seed)
+        # Палитра и темп анимации зависят от seed: у каждого клипа свой вид залипалки.
+        self.palette = _make_palette(self.rng)
+        self.time_scale = float(self.rng.uniform(0.78, 1.30))
         self.t = 0.0
         self.sparks: list[_Spark] = []
         self.frame = np.empty((self.h, self.w, 3), dtype=np.uint8)
@@ -271,7 +307,7 @@ class _BaseSim:
             alpha = i / n
             p0 = (int(round(pts[i - 1][0])), int(round(pts[i - 1][1])))
             p1 = (int(round(pts[i][0])), int(round(pts[i][1])))
-            c = _NEON_BGR[i % len(_NEON_BGR)] if rainbow else color
+            c = self.palette[i % len(self.palette)] if rainbow else color
             thick = max(1, int(round(max_thick * (alpha ** 1.35))))
             cv2.line(frame, p0, p1, _dim_bgr(c, 0.12 + 0.72 * alpha), thick, cv2.LINE_AA)
 
@@ -344,10 +380,16 @@ class _RingEscapeSim(_BaseSim):
         super().__init__(width, height, seed)
         self.ball_r = self.px(16.0, 3)
         self.ring_thick = self.px(4.5, 1)
-        self.bx = float(self.cx + 12.0 * self.s)
-        self.by = float(self.cy - 22.0 * self.s)
-        self.vx = 320.0 * self.s
-        self.vy = -240.0 * self.s
+        # Индивидуальный характер клипа: число колец, геометрия, скорости, вращение.
+        self.n_rings = int(self.rng.integers(7, 10))
+        self.r_step_k = float(self.rng.uniform(0.90, 1.14))
+        self.gap_k = float(self.rng.uniform(0.84, 1.05))
+        self.omega_k = float(self.rng.uniform(0.78, 1.30))
+        self.dir_k = 1.0 if self.rng.random() < 0.5 else -1.0
+        self.speed_k = float(self.rng.uniform(0.82, 1.24))
+        self.gravity_k = float(self.rng.uniform(0.90, 1.10))
+        self.phase0 = float(self.rng.uniform(0.0, 2.0 * math.pi))
+        self.trail_col = self.palette[int(self.rng.integers(0, len(self.palette)))]
         self.trail: list[tuple[float, float]] = []
         self.rings: list[dict] = []
         self.reset_timer = 0.0
@@ -355,21 +397,26 @@ class _RingEscapeSim(_BaseSim):
 
     def _init_rings(self) -> None:
         self.rings.clear()
-        n_rings = 8
         r_min = 125.0 * self.s
-        r_step = 42.0 * self.s
-        for i in range(n_rings):
+        r_step = 42.0 * self.s * self.r_step_k
+        for i in range(self.n_rings):
             self.rings.append({
                 "r": r_min + i * r_step,
-                "angle": _norm_angle(i * 0.72),
-                "omega": (1.15 + 0.14 * (i % 4)) * (1.0 if i % 2 == 0 else -1.0),
-                "gap": 0.92,  # ~53°
-                "color": _NEON_BGR[i % len(_NEON_BGR)],
+                "angle": _norm_angle(
+                    self.phase0 + i * 0.72 * self.dir_k
+                    + float(self.rng.uniform(-0.16, 0.16))
+                ),
+                "omega": (1.15 + 0.14 * (i % 4)) * (1.0 if i % 2 == 0 else -1.0)
+                * self.omega_k * self.dir_k,
+                "gap": 0.92 * self.gap_k,  # ~53°
+                "color": self.palette[i % len(self.palette)],
             })
-        self.bx = float(self.cx + 12.0 * self.s)
-        self.by = float(self.cy - 22.0 * self.s)
-        self.vx = float(self.rng.choice([-1.0, 1.0])) * 310.0 * self.s
-        self.vy = -250.0 * self.s
+        ang = float(self.rng.uniform(0.0, 2.0 * math.pi))
+        spd = 330.0 * self.s * self.speed_k
+        self.bx = float(self.cx + math.cos(ang) * 16.0 * self.s)
+        self.by = float(self.cy + math.sin(ang) * 16.0 * self.s)
+        self.vx = math.cos(ang) * spd
+        self.vy = math.sin(ang) * spd
         self.trail.clear()
 
     def step(self, dt: float) -> np.ndarray:
@@ -382,7 +429,7 @@ class _RingEscapeSim(_BaseSim):
                 self.reset_timer = 0.0
                 self._init_rings()
         else:
-            g = 960.0 * self.s
+            g = 960.0 * self.s * self.gravity_k
             sdt = dt / SUBSTEPS
             broken: list[int] = []
             for _ in range(SUBSTEPS):
@@ -466,7 +513,7 @@ class _RingEscapeSim(_BaseSim):
             _draw_neon_arc(frame, self.cx, self.cy, int(round(rg["r"])), start_deg, end_deg, rg["color"], self.ring_thick)
 
         self._step_and_draw_sparks(dt, frame)
-        self._draw_trail(frame, self.trail, (255, 240, 120), self.ball_r)
+        self._draw_trail(frame, self.trail, self.trail_col, self.ball_r)
         self._draw_ball(frame, self.bx, self.by, self.ball_r, (255, 255, 255))
         return frame
 
@@ -489,8 +536,8 @@ class _DuplicatorTrapsSim(_BaseSim):
         self.arc1_a = 0.2
         self.arc2_a = 3.3
         self.balls = [
-            {"x": self.cx - 45.0 * self.s, "y": self.cy - 60.0 * self.s, "vx": 280.0 * self.s, "vy": -160.0 * self.s, "col": _NEON_BGR[0], "cd": 0.0},
-            {"x": self.cx + 45.0 * self.s, "y": self.cy - 25.0 * self.s, "vx": -250.0 * self.s, "vy": -210.0 * self.s, "col": _NEON_BGR[1], "cd": 0.0},
+            {"x": self.cx - 45.0 * self.s, "y": self.cy - 60.0 * self.s, "vx": 280.0 * self.s, "vy": -160.0 * self.s, "col": self.palette[0], "cd": 0.0},
+            {"x": self.cx + 45.0 * self.s, "y": self.cy - 25.0 * self.s, "vx": -250.0 * self.s, "vy": -210.0 * self.s, "col": self.palette[1], "cd": 0.0},
         ]
 
     def step(self, dt: float) -> np.ndarray:
@@ -526,8 +573,8 @@ class _DuplicatorTrapsSim(_BaseSim):
                         b["vy"] -= 2.01 * vn * ny
 
                 for trap_r, arc_a, trap_col in (
-                    (self.trap_r1, self.arc1_a, _NEON_BGR[0]),
-                    (self.trap_r2, self.arc2_a, _NEON_BGR[2]),
+                    (self.trap_r1, self.arc1_a, self.palette[0]),
+                    (self.trap_r2, self.arc2_a, self.palette[2]),
                 ):
                     if abs(dist - trap_r) <= self.ball_r + self.arc_thick * 0.6:
                         if _angle_in_arc(theta, arc_a, self.trap_span):
@@ -545,7 +592,7 @@ class _DuplicatorTrapsSim(_BaseSim):
                             if b["cd"] <= 0.0 and (len(self.balls) + len(spawned) < 44):
                                 b["cd"] = 0.55
                                 self._spawn_burst(b["x"], b["y"], trap_col, count=8, speed=210.0)
-                                col = _NEON_BGR[(len(self.balls) + len(spawned)) % len(_NEON_BGR)]
+                                col = self.palette[(len(self.balls) + len(spawned)) % len(self.palette)]
                                 spawned.append({
                                     "x": b["x"],
                                     "y": b["y"],
@@ -561,9 +608,9 @@ class _DuplicatorTrapsSim(_BaseSim):
                 self._spawn_burst(old["x"], old["y"], old["col"], count=4, speed=260.0)
             self.balls = self.balls[-4:]
 
-        _draw_neon_circle(frame, self.cx, self.cy, int(round(self.arena_r)), _NEON_BGR[3], self.ring_thick)
-        _draw_neon_arc(frame, self.cx, self.cy, int(round(self.trap_r1)), math.degrees(self.arc1_a), math.degrees(self.arc1_a + self.trap_span), _NEON_BGR[0], self.arc_thick)
-        _draw_neon_arc(frame, self.cx, self.cy, int(round(self.trap_r2)), math.degrees(self.arc2_a), math.degrees(self.arc2_a + self.trap_span), _NEON_BGR[2], self.arc_thick)
+        _draw_neon_circle(frame, self.cx, self.cy, int(round(self.arena_r)), self.palette[3], self.ring_thick)
+        _draw_neon_arc(frame, self.cx, self.cy, int(round(self.trap_r1)), math.degrees(self.arc1_a), math.degrees(self.arc1_a + self.trap_span), self.palette[0], self.arc_thick)
+        _draw_neon_arc(frame, self.cx, self.cy, int(round(self.trap_r2)), math.degrees(self.arc2_a), math.degrees(self.arc2_a + self.trap_span), self.palette[2], self.arc_thick)
         self._step_and_draw_sparks(dt, frame)
         for b in self.balls:
             self._draw_ball(frame, b["x"], b["y"], self.ball_r, b["col"])
@@ -634,7 +681,7 @@ class _SpikeShaftSim(_BaseSim):
             "r": self.px(16.0, 3),
             "kind": int(self.rng.integers(0, 4)),  # 0=circle, 1=square, 2=triangle, 3=star
             "ang": float(self.rng.uniform(0.0, 360.0)),
-            "col": _NEON_BGR[int(self.rng.integers(0, len(_NEON_BGR)))],
+            "col": self.palette[int(self.rng.integers(0, len(self.palette)))],
         })
 
     def step(self, dt: float) -> np.ndarray:
@@ -776,10 +823,10 @@ class _SpiralPipeSim(_BaseSim):
 
         # 4 концентрических желоба внутри круга: на каждом витке разрыв для перехода глубже
         self.tracks = [
-            {"r": 390.0 * self.s, "gap_start": 1.25, "gap_span": 0.72, "omega": 0.55, "col": _NEON_BGR[0]},
-            {"r": 300.0 * self.s, "gap_start": 4.10, "gap_span": 0.78, "omega": -0.70, "col": _NEON_BGR[3]},
-            {"r": 210.0 * self.s, "gap_start": 2.15, "gap_span": 0.85, "omega": 0.85, "col": _NEON_BGR[4]},
-            {"r": 120.0 * self.s, "gap_start": 0.90, "gap_span": 1.15, "omega": -0.95, "col": _NEON_BGR[1]},
+            {"r": 390.0 * self.s, "gap_start": 1.25, "gap_span": 0.72, "omega": 0.55, "col": self.palette[0]},
+            {"r": 300.0 * self.s, "gap_start": 4.10, "gap_span": 0.78, "omega": -0.70, "col": self.palette[3]},
+            {"r": 210.0 * self.s, "gap_start": 2.15, "gap_span": 0.85, "omega": 0.85, "col": self.palette[4]},
+            {"r": 120.0 * self.s, "gap_start": 0.90, "gap_span": 1.15, "omega": -0.95, "col": self.palette[1]},
         ]
         self.marbles: list[dict] = []
         self.spawn_timer = 0.0
@@ -792,7 +839,7 @@ class _SpiralPipeSim(_BaseSim):
             "y": min(self.cy - 20.0 * self.s, self.pipe_y0 + y_offset),
             "vx": float(self.rng.uniform(-45.0, 45.0)) * self.s,
             "vy": 90.0 * self.s,
-            "col": _NEON_BGR[int(self.rng.integers(0, len(_NEON_BGR)))],
+            "col": self.palette[int(self.rng.integers(0, len(self.palette)))],
             "duped": False,
         })
 
@@ -845,7 +892,7 @@ class _SpiralPipeSim(_BaseSim):
                                 "y": m["y"],
                                 "vx": -m["vx"] + 60.0 * self.s,
                                 "vy": m["vy"] * 0.85,
-                                "col": _NEON_BGR[(idx + 2) % len(_NEON_BGR)],
+                                "col": self.palette[(idx + 2) % len(self.palette)],
                                 "duped": True,
                             })
                         continue
@@ -884,8 +931,8 @@ class _SpiralPipeSim(_BaseSim):
         xr = int(round(self.cx + self.pipe_half))
         yt = int(round(self.pipe_y0))
         yb = int(round(self.cy - self.tracks[0]["r"] - 4.0 * self.s))
-        _draw_neon_line(frame, (xl, yt), (xl, max(yt + 8, yb)), _NEON_BGR[0], self.ring_thick)
-        _draw_neon_line(frame, (xr, yt), (xr, max(yt + 8, yb)), _NEON_BGR[0], self.ring_thick)
+        _draw_neon_line(frame, (xl, yt), (xl, max(yt + 8, yb)), self.palette[0], self.ring_thick)
+        _draw_neon_line(frame, (xr, yt), (xr, max(yt + 8, yb)), self.palette[0], self.ring_thick)
 
         # Концентрические дуги-желоба
         for tr in self.tracks:
@@ -895,7 +942,7 @@ class _SpiralPipeSim(_BaseSim):
 
         # Центральная воронка приёма
         pulse_r = self.px(38.0 + 4.0 * math.sin(self.t * 6.0), 4)
-        _draw_neon_circle(frame, self.cx, self.cy, pulse_r, _NEON_BGR[5], self.ring_thick)
+        _draw_neon_circle(frame, self.cx, self.cy, pulse_r, self.palette[5], self.ring_thick)
 
         self._step_and_draw_sparks(dt, frame)
         for m in self.marbles:
@@ -937,11 +984,11 @@ class _BreakerClusterSim(_BaseSim):
             while x <= lim:
                 if math.hypot(x, y) <= lim:
                     # Полосатая/диагональная неоновая раскраска кластера
-                    c_idx = (row + int((x + lim) / max(1.0, step))) % len(_NEON_BGR)
+                    c_idx = (row + int((x + lim) / max(1.0, step))) % len(self.palette)
                     self.orbs.append({
                         "x": float(self.cx + x),
                         "y": float(self.cy + y),
-                        "col": _NEON_BGR[c_idx],
+                        "col": self.palette[c_idx],
                     })
                 x += step
             y += step * 0.87
@@ -1008,7 +1055,7 @@ class _BreakerClusterSim(_BaseSim):
         if len(self.trail) > 12:
             self.trail.pop(0)
 
-        _draw_neon_circle(frame, self.cx, self.cy, int(round(self.arena_r)), _NEON_BGR[2], self.ring_thick)
+        _draw_neon_circle(frame, self.cx, self.cy, int(round(self.arena_r)), self.palette[2], self.ring_thick)
         for o in self.orbs:
             self._draw_ball(frame, o["x"], o["y"], self.orb_r, o["col"])
         self._step_and_draw_sparks(dt, frame)
@@ -1028,7 +1075,7 @@ class _LaserBattleSim(_BaseSim):
         self.arena_r = int(round(420.0 * self.s))
         self.ring_thick = self.px(4.5, 1)
         self.beam_thick = self.px(2.5, 1)
-        self.colors = [_NEON_BGR[0], _NEON_BGR[1], _NEON_BGR[3], _NEON_BGR[4], _NEON_BGR[5]]
+        self.colors = [self.palette[0], self.palette[1], self.palette[3], self.palette[4], self.palette[5]]
         self.sectors: list[dict] = []
         self._reset_sectors()
 
@@ -1136,7 +1183,7 @@ class _CoreRingsSim(_BaseSim):
                 "angle": _norm_angle(k * 0.95),
                 "omega": (1.0 + 0.16 * k) * (1.0 if k % 2 == 0 else -1.0),
                 "gap": 0.95,
-                "col": _NEON_BGR[k % len(_NEON_BGR)],
+                "col": self.palette[k % len(self.palette)],
             })
         # Шарик стартует снаружи, пробивается внутрь к ядру-мишени
         self.bx = float(self.cx)
@@ -1225,8 +1272,8 @@ class _CoreRingsSim(_BaseSim):
 
         if hit_core:
             self.core_pulse = 1.0
-            self._spawn_burst(self.cx, self.cy, _NEON_BGR[5], count=32, speed=360.0)
-            self._spawn_burst(self.cx, self.cy, _NEON_BGR[3], count=20, speed=260.0)
+            self._spawn_burst(self.cx, self.cy, self.palette[5], count=32, speed=360.0)
+            self._spawn_burst(self.cx, self.cy, self.palette[3], count=20, speed=260.0)
             self._init_level()
 
         self.trail.append((self.bx, self.by))
@@ -1241,13 +1288,13 @@ class _CoreRingsSim(_BaseSim):
 
         # Ядро-мишень
         cr_outer = self.px((68.0 + 8.0 * self.core_pulse + 4.0 * math.sin(self.t * 6.0)), 6)
-        _draw_neon_circle(frame, self.cx, self.cy, cr_outer, _NEON_BGR[5], self.ring_thick)
-        _draw_neon_circle(frame, self.cx, self.cy, max(4, cr_outer // 2), _NEON_BGR[3], max(1, self.ring_thick - 1))
+        _draw_neon_circle(frame, self.cx, self.cy, cr_outer, self.palette[5], self.ring_thick)
+        _draw_neon_circle(frame, self.cx, self.cy, max(4, cr_outer // 2), self.palette[3], max(1, self.ring_thick - 1))
         self._draw_ball(frame, self.cx, self.cy, max(3, cr_outer // 4), (255, 255, 255))
 
         self._step_and_draw_sparks(dt, frame)
-        self._draw_trail(frame, self.trail, _NEON_BGR[3], self.ball_r)
-        self._draw_ball(frame, self.bx, self.by, self.ball_r, _NEON_BGR[3])
+        self._draw_trail(frame, self.trail, self.palette[3], self.ball_r)
+        self._draw_ball(frame, self.bx, self.by, self.ball_r, self.palette[3])
         return frame
 
 
@@ -1278,7 +1325,7 @@ class _NeonRingsSim(_BaseSim):
                 "angle": _norm_angle(idx * 1.15),
                 "omega": (1.25 - 0.12 * idx) * (1.0 if idx % 2 == 0 else -1.0),
                 "gap": 0.96,
-                "col": _NEON_BGR[(idx + 4) % len(_NEON_BGR)],
+                "col": self.palette[(idx + 4) % len(self.palette)],
                 "flash": 0.0,
             })
         self.bx = float(self.cx + 20.0 * self.s)
@@ -1365,7 +1412,7 @@ class _NeonRingsSim(_BaseSim):
         for rg in self.rings:
             s_deg = math.degrees(rg["angle"] + rg["gap"])
             e_deg = math.degrees(rg["angle"] + 2.0 * math.pi)
-            draw_col = _NEON_BGR[3] if rg["flash"] > 0.45 else rg["col"]
+            draw_col = self.palette[3] if rg["flash"] > 0.45 else rg["col"]
             _draw_neon_arc(frame, self.cx, self.cy, int(round(rg["r"])), s_deg, e_deg, draw_col, self.ring_thick)
 
         self._step_and_draw_sparks(dt, frame)
@@ -1438,6 +1485,7 @@ def render_retention_video(
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
     encoder: str = "libx264",
+    seed: int = 42,
     cancel_event=None,
     log: Callable[[str], None] | None = None,
 ) -> Path:
@@ -1451,7 +1499,9 @@ def render_retention_video(
     total_frames = max(1, int(math.ceil(dur * fps_val)))
     dt = 1.0 / fps_val
 
-    sim = create_simulation(preset_id, width=w, height=h)
+    sim = create_simulation(preset_id, width=w, height=h, seed=seed)
+    # Темп симуляции тоже зависит от seed — скорость шарика у клипов разная.
+    frame_dt = dt * float(getattr(sim, "time_scale", 1.0))
     staged = out_path.with_name(f".ret_tmp_{out_path.stem}_{int(time.time() * 1000)}.mp4")
     cmd = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
@@ -1494,7 +1544,7 @@ def render_retention_video(
                 if cancel_event is not None and cancel_event.is_set():
                     runtime.kill_process_tree(proc)
                     raise RuntimeError("Генерация залипалки отменена")
-                frame = sim.step(dt)
+                frame = sim.step(frame_dt)
                 proc.stdin.write(frame.tobytes())
         except (BrokenPipeError, OSError) as exc:
             rc = proc.wait(timeout=15)
@@ -1541,6 +1591,7 @@ def ensure_retention_clip(
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
     cache_dir: Path | None = None,
+    seed: int = 42,
     cancel_event=None,
     log: Callable[[str], None] | None = None,
 ) -> Path:
@@ -1550,7 +1601,8 @@ def ensure_retention_clip(
     h = max(64, int(height) // 2 * 2)
     fps_val = max(15, int(fps))
     bucket = max(15, int(math.ceil(max(1.0, float(min_duration)) / 15.0) * 15))
-    target = target_dir / f"{preset_id}_v{RETENTION_PREVIEW_VERSION}_{w}x{h}_{fps_val}fps_{bucket}s.mp4"
+    seed_tag = f"_s{int(seed) & 0xFFFFFFFF:x}"
+    target = target_dir / f"{preset_id}_v{RETENTION_PREVIEW_VERSION}_{w}x{h}_{fps_val}fps_{bucket}s{seed_tag}.mp4"
     with _CACHE_LOCK:
         if target.is_file() and target.stat().st_size > 10_000:
             return target
@@ -1562,6 +1614,7 @@ def ensure_retention_clip(
             width=w,
             height=h,
             fps=fps_val,
+            seed=seed,
             cancel_event=cancel_event,
             log=log,
         )

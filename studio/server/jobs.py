@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from core import ai, banner_timing, downloader, paths, processor, publisher, runtime, source_cache, splitter, transcriber, webcam_detect
+from core import ai, banner_timing, downloader, paths, processor, publisher, retention_bg, runtime, source_cache, splitter, transcriber, webcam_detect
 from core.downloader import DownloadCancelled
 from core.pipeline import JobConfig, run_job
 from core.processor import CancelledError, Renderer, SplitSettings, render_clips, split_heights
@@ -41,6 +41,53 @@ def _project_work_dir(project_id: str, proj: dict | None = None) -> Path:
     if proj is not None:
         return _project_out_dir(proj) / "source"
     return paths.TEMP_DIR / f"studio_{project_id}"
+
+
+def _clip_own_source(clip: dict) -> Path | None:
+    """Собственный видеофрагмент клипа (живые клипы: у каждого свой section_*.mp4).
+
+    Для stream_vod исходник проекта — только аудио для транскрибации, рендерить из него нельзя.
+    """
+    raw = str(clip.get("source_media_path") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        p = runtime.user_data_dir() / p
+    if p.is_file() and p.stat().st_size > 0:
+        return p
+    return None
+
+
+def _source_has_video(ffprobe: str, path: Path) -> bool:
+    """Есть ли в файле видеодорожка. При сбое проверки не блокируем рендер."""
+    try:
+        proc = run_hidden(
+            [
+                ffprobe, "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=index",
+                "-of", "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+        )
+        return bool((proc.stdout or "").strip())
+    except Exception:
+        return True
+
+
+def _short_error_text(text: str, limit: int = 500) -> str:
+    """Обрезает длинную ошибку, сохраняя начало и самый информативный хвост."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    head = text[: limit // 3]
+    tail = text[-(limit - len(head) - 3):]
+    return f"{head}…{tail}"
 
 
 _CRED_RE = re.compile(r"(https?|socks5h?)://[^:@\s]+:[^@\s]+@", re.IGNORECASE)
@@ -907,7 +954,7 @@ class JobManager:
                                 project_id,
                                 status="error",
                                 stage="Ошибка",
-                                error_text=str(exc)[:600],
+                                error_text=_short_error_text(str(exc), 600),
                                 queue_order=0,
                             )
                 finally:
@@ -1042,11 +1089,11 @@ class JobManager:
                     {"word": w.text, "start": round(w.start, 3), "end": round(w.end, 3)}
                     for w in words
                 ]
-                self.db.update_project(
-                    project_id,
-                    source_media_path=str(video_path),
-                    transcript=full_transcript,
-                )
+                proj_updates: dict[str, Any] = {"transcript": full_transcript}
+                if not clip_sources:
+                    # Для живых проектов video_path — лишь первый из фрагментов.
+                    proj_updates["source_media_path"] = str(video_path)
+                self.db.update_project(project_id, **proj_updates)
                 existing_by_idx = (
                     {c["index_num"]: c for c in self.db.list_clips(project_id)}
                     if is_resume
@@ -1214,7 +1261,7 @@ class JobManager:
                     tb_text=tb_str,
                 )
                 self._append_log(project_id, f"Ошибка: {exc}")
-                err_msg = str(exc)[:600]
+                err_msg = _short_error_text(str(exc), 600)
                 if isinstance(exc, _dl.YouTubeBotCheckError) or getattr(exc, "code", "") == "youtube_auth_required":
                     err_msg = f"[youtube_auth_required] {err_msg}"
                 self.db.update_project(project_id, status="error", stage="Ошибка", error_text=err_msg, queue_order=0)
@@ -1300,11 +1347,13 @@ class JobManager:
             if not proj:
                 raise RuntimeError("Проект клипа не найден")
             sysinfo = check_system()
-            src_media = self._resolve_or_restore_project_source(
-                proj,
-                sysinfo,
-                cancel_event=cancel_event,
-            )
+            src_media = _clip_own_source(clip)
+            if src_media is None:
+                src_media = self._resolve_or_restore_project_source(
+                    proj,
+                    sysinfo,
+                    cancel_event=cancel_event,
+                )
             self._rerender_single_clip_atomic(
                 proj,
                 clip,
@@ -1326,7 +1375,7 @@ class JobManager:
                 mode="rerender",
                 tb_text=traceback.format_exc(),
             )
-            self.db.update_clip(clip_id, status="error", error_text=str(exc)[:500])
+            self.db.update_clip(clip_id, status="error", error_text=_short_error_text(str(exc)))
         finally:
             try:
                 cur_clip = self.db.get_clip(clip_id)
@@ -1755,6 +1804,11 @@ class JobManager:
         if config_overrides:
             merged_cfg.update(config_overrides)
         merged_ov = dict(clip.get("overrides") or {})
+        # Область вебки — глобальная настройка проекта. В overrides_json клипа
+        # лежит снапшот настроек на момент его рендера, поэтому он не должен
+        # перебивать свежий выбор пользователя.
+        merged_ov.pop("webcam_region", None)
+        merged_ov.pop("webcam_locked", None)
         if config_overrides:
             for k in (
                 "crop_mode", "split", "webcam_region", "cam_top", "cam_pct", "separator", "sep_color",
@@ -1778,8 +1832,25 @@ class JobManager:
         )
         _maybe_autodetect_split(job_cfg, src_media, sysinfo.ffmpeg)
 
+        if not _source_has_video(sysinfo.ffprobe, Path(src_media)):
+            raise RuntimeError(
+                f"Исходник клипа не содержит видеодорожки: {src_media}. "
+                "Нужен видеофрагмент этого клипа (для живых трансляций — его section-файл)."
+            )
+
         rel_start = float(clip["rel_start_sec"])
         rel_end = float(clip["rel_end_sec"])
+        clip_own = _clip_own_source(clip)
+        same_source = False
+        if clip_own is not None:
+            try:
+                same_source = clip_own.resolve() == Path(src_media).resolve()
+            except OSError:
+                same_source = clip_own.name == Path(src_media).name
+        if not same_source:
+            # Рендерим не из файла-фрагмента клипа — значит, шкала абсолютная.
+            rel_start = float(clip["start_sec"])
+            rel_end = float(clip["end_sec"])
         clip_start_orig = float(clip["start_sec"])
         clip_end_orig = float(clip["end_sec"])
         time_offset = rel_start - clip_start_orig
@@ -1849,11 +1920,8 @@ class JobManager:
                 timed_plans = [win]
 
             top_badge_arg: dict[str, Any] | str | None = None
-            if job_cfg.part_badge_enabled and (
-                proj.get("source_mode") == "movies"
-                or bool(clip_ov.get("top_badge"))
-                or bool(merged_ov.get("part_badge_enabled"))
-            ):
+            saved_badge = str(clip_ov.get("top_badge") or "").strip()
+            if proj.get("source_mode") == "movies" and job_cfg.part_badge_enabled:
                 part_num = int(
                     merged_ov.get("part_badge_number")
                     or (job_cfg.part_start_number + int(clip["index_num"]))
@@ -1862,6 +1930,15 @@ class JobManager:
                 top_badge_arg = {
                     "enabled": True,
                     "text": f"{prefix} {part_num}",
+                    "y": job_cfg.part_badge_y,
+                    "x_align": job_cfg.part_badge_x_align,
+                    "x": job_cfg.part_badge_x,
+                }
+            elif saved_badge:
+                # Плашка была на исходном рендере (например, фильм) — сохраняем её.
+                top_badge_arg = {
+                    "enabled": True,
+                    "text": saved_badge,
                     "y": job_cfg.part_badge_y,
                     "x_align": job_cfg.part_badge_x_align,
                     "x": job_cfg.part_badge_x,
@@ -1907,6 +1984,7 @@ class JobManager:
                 pre_crop=pre_crop,
                 retention_preset=job_cfg.retention_preset,
                 retention_cache_dir=_project_work_dir(proj["id"], proj) / "retention_bg",
+                retention_seeds=[retention_bg.clip_seed_for_start(clip_start_orig)],
                 audio_stream_index=job_cfg.audio_stream_index,
                 on_crop_path=_on_crop,
                 measured_loudness_list=[cached_loudness] if cached_loudness is not None else None,
@@ -2061,12 +2139,7 @@ class JobManager:
                         st["stage"] = msg
                         st["status"] = status
 
-            src_media = self._resolve_or_restore_project_source(
-                proj,
-                sysinfo,
-                cancel_event=ev,
-                status_cb=lambda m: _set_stage(m, status="restoring"),
-            )
+            project_src: Path | None = None
             proj = self.db.get_project(project_id) or proj
 
             for idx, cid in enumerate(clip_ids, start=1):
@@ -2075,6 +2148,16 @@ class JobManager:
                 clip = self.db.get_clip(cid)
                 if not clip:
                     continue
+                clip_src = _clip_own_source(clip)
+                if clip_src is None:
+                    if project_src is None:
+                        project_src = self._resolve_or_restore_project_source(
+                            proj,
+                            sysinfo,
+                            cancel_event=ev,
+                            status_cb=lambda m: _set_stage(m, status="restoring"),
+                        )
+                    clip_src = project_src
                 with self._lock:
                     st = self._batch_rerender_jobs.get(project_id)
                     if st:
@@ -2085,7 +2168,7 @@ class JobManager:
                     self._rerender_single_clip_atomic(
                         proj,
                         clip,
-                        src_media,
+                        clip_src,
                         sysinfo,
                         config_overrides=overrides,
                         cancel_event=ev,

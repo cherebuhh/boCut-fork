@@ -10,6 +10,7 @@ import type {
   Clip,
   ClipEditorData,
   HealthInfo,
+  LiveState,
   Preset,
   Project,
   QueuedJobSummary,
@@ -241,6 +242,11 @@ export const api = {
     req<{ project: Project }>(`/api/projects/${id}`, {
       method: "PATCH",
       body: JSON.stringify({ title }),
+    }),
+  patchProjectConfig: (id: string, config: Partial<StudioConfig>) =>
+    req<{ project: Project }>(`/api/projects/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ config }),
     }),
   prioritizeJob: (id: string, forceNow = false) =>
     req<{
@@ -522,6 +528,31 @@ export const api = {
       `/api/streamers/${streamerId}/cut-latest`,
       { method: "POST" }
     ),
+
+  liveState: () => req<LiveState>("/api/live"),
+  createLiveSession: (payload: {
+    url: string;
+    clip_len?: number;
+    pre_roll?: number;
+    config?: Partial<StudioConfig>;
+  }) =>
+    req<LiveState>("/api/live/sessions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteLiveSession: (sessionId: string) =>
+    req<LiveState>(`/api/live/sessions/${sessionId}`, { method: "DELETE" }),
+  checkLiveSession: (sessionId: string) =>
+    req<LiveState>(`/api/live/sessions/${sessionId}/check`, { method: "POST" }),
+  finalizeLiveSession: (sessionId: string) =>
+    req<LiveState>(`/api/live/sessions/${sessionId}/finalize`, { method: "POST" }),
+  addLiveMark: (payload?: { session_id?: string; note?: string }) =>
+    req<LiveState>("/api/live/marks", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+  deleteLiveMark: (markId: string) =>
+    req<LiveState>(`/api/live/marks/${markId}`, { method: "DELETE" }),
 };
 
 export async function nativePickVideo(): Promise<string | null> {

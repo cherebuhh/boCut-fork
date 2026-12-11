@@ -390,7 +390,7 @@ if (-not $Update -and $localSource -and ((Resolve-Path $localSource).Path -eq (R
     if (-not (Invoke-DownloadRetry "$RepoUrl/archive/refs/heads/$Branch.zip" $tmpZip 5)) {
         Fail "Не удалось скачать архив после 5 попыток (проверьте сеть/прокси): $RepoUrl"
     }
-    Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+    Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract
     $inner = Get-ChildItem -Path $tmpExtract -Directory | Select-Object -First 1
     if (-not $inner) { Fail "Архив пуст" }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -671,7 +671,7 @@ exit /b 1
 start "" "%BOCUT_HOME%.venv\Scripts\pythonw.exe" -X utf8 "%BOCUT_HOME%studio\desktop.py"
 exit /b 0
 :update
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$u='https://raw.githubusercontent.com/JAGUARWR/boCut_/$Branch/install.ps1'; $t=Join-Path $env:TEMP 'bocut_update_install.ps1'; try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $u -OutFile $t -UseBasicParsing -TimeoutSec 20; if ((Test-Path $t) -and (Get-Item $t).Length -gt 1024) { & $t -Update -InstallDir '%BOCUT_HOME%.' ; exit $LASTEXITCODE } } catch {}; & '%BOCUT_HOME%install.ps1' -Update -InstallDir '%BOCUT_HOME%.' ; exit $LASTEXITCODE"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%BOCUT_HOME%install.ps1" -Update -InstallDir "%BOCUT_HOME%." -DataDir "$DataDir"
 exit /b %ERRORLEVEL%
 :doctor
 "%BOCUT_HOME%.venv\Scripts\python.exe" -X utf8 "%BOCUT_HOME%studio\desktop.py" --doctor

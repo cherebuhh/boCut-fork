@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import Callable
 
-from core import ai, local_analyze, paths, runtime, source_cache, splitter
+from core import ai, local_analyze, paths, retention_bg, runtime, source_cache, splitter
 from core.downloader import (download_audio, download_sections, download_video,
                              probe_media_metadata)
 from core.processor import (BannerSettings, Renderer, SplitSettings, detect_letterbox_crop,
@@ -107,6 +107,110 @@ class JobResult:
     duration: float
 
 
+def prepare_live_sections(
+    config: JobConfig,
+    src: str,
+    job_temp: Path,
+    ffmpeg_dir: Path,
+    *,
+    log: Callable[[str], None],
+    on_progress: Callable[[str, float | None], None],
+    emit_cp: Callable[..., None],
+    temp_files: list[Path],
+    cancel_event=None,
+    register_process: Callable | None = None,
+    unregister_process: Callable | None = None,
+    skip_transcribe: bool = False,
+) -> tuple[Path, float, list[Path], list[tuple[float, float]]]:
+    """Живой режим: вместо всего VOD качаем окна вокруг меток и распознаём только их.
+
+    Возвращает (первый фрагмент, длительность VOD, фрагменты, диапазоны).
+    """
+    segments_abs = splitter.parse_timecodes(config.timecodes)
+    if not segments_abs:
+        raise ValueError("Не заданы таймкоды клипов")
+
+    duration = 0.0
+    on_progress("Определяю длительность видео…", 0.01)
+    try:
+        duration = float(probe_media_metadata(src, timeout=20.0).get("duration") or 0.0)
+    except Exception as exc:
+        log(f"Не удалось узнать длительность по ссылке: {exc}")
+    if duration <= 0:
+        # Метаданные не отдались: берём конец последней метки, иначе проверка
+        # таймкодов ниже сравнивала бы их с длиной одного фрагмента.
+        duration = max(s.end for s in segments_abs)
+        log("Длительность VOD неизвестна — ориентируюсь на последнюю метку")
+    if duration > 0:
+        beyond = [s for s in segments_abs if s.end > duration + 0.5]
+        if beyond:
+            raise ValueError(
+                f"таймкоды выходят за пределы видео ({splitter.format_ts(duration)})"
+            )
+
+    ranges = [
+        (
+            max(0.0, s.start - 2.0),
+            min(duration, s.end + 2.0) if duration > 0 else s.end + 2.0,
+        )
+        for s in segments_abs
+    ]
+    on_progress("Скачивание фрагментов видео…", 0.03)
+    sections = download_sections(
+        src, job_temp, ffmpeg_dir, ranges,
+        log=log, cancel_event=cancel_event,
+        status_cb=lambda msg, frac: on_progress(msg, 0.03 + (frac or 0.0) * 0.17),
+        register_process=register_process,
+        unregister_process=unregister_process,
+        max_quality=config.max_quality,
+    )
+    if not sections:
+        raise RuntimeError("Не удалось скачать фрагменты видео")
+    temp_files.extend(sections)
+    log(f"Фрагменты скачаны: {len(sections)} шт. (полный VOD не качаем)")
+
+    if config.subs_enabled and sections and not skip_transcribe:
+        total = len(sections)
+        words: list[Word] = []
+        for i, (section, rng) in enumerate(zip(sections, ranges)):
+            base = 0.2 + 0.3 * (i / max(1, total))
+            on_progress(f"Распознавание речи: фрагмент {i + 1}/{total}…", base)
+            try:
+                section_dur = splitter.probe_duration(config.ffprobe, section)
+            except Exception:
+                section_dur = 0.0
+            local_words = transcribe_words(
+                section,
+                config.sub_model,
+                config.sub_lang,
+                log=log,
+                cancel_event=cancel_event,
+                duration=section_dur,
+                progress=lambda msg, f, b=base: on_progress(msg, b),
+                device=config.whisper_device,
+                compute_type=config.whisper_compute,
+                cpu_threads=config.whisper_threads,
+            )
+            shift = float(rng[0])
+            words.extend(Word(w.start + shift, w.end + shift, w.text) for w in local_words)
+        words.sort(key=lambda w: (w.start, w.end))
+        deduped: list[Word] = []
+        for w in words:
+            if deduped and w.text == deduped[-1].text and abs(w.start - deduped[-1].start) < 0.25:
+                continue
+            deduped.append(w)
+        payload = [
+            {"word": w.text, "start": round(w.start, 3), "end": round(w.end, 3)}
+            for w in deduped
+        ]
+        tpath = job_temp / "transcript.json"
+        tpath.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        emit_cp(transcribed=True, transcript_path=str(tpath), words=payload)
+        log(f"Распознано только по фрагментам: {len(payload)} слов")
+
+    return sections[0], duration, sections, ranges
+
+
 def run_job(
     config: JobConfig,
     on_progress: Callable[[str, float | None], None] | None = None,
@@ -139,6 +243,9 @@ def run_job(
     job_temp = Path(work_dir) if work_dir is not None else paths.TEMP_DIR
     job_temp.mkdir(parents=True, exist_ok=True)
     temp_files: list[Path] = []
+    fast_duration: float = 0.0
+    fast_sections: list[Path] | None = None
+    fast_ranges: list[tuple[float, float]] | None = None
     log(
         f"Профиль [{config.performance_mode}]: видео={config.encoder}"
         + (f" (-threads {config.ffmpeg_threads})" if config.ffmpeg_threads > 0 else "")
@@ -170,6 +277,27 @@ def run_job(
 
     if (
         config.is_url
+        and effective_source_mode == "stream"
+        and config.mode == "timecodes"
+        and str(config.timecodes or "").strip()
+    ):
+        # Живой режим: таймкоды известны заранее, поэтому качаем и распознаём только их.
+        # Стоит раньше проверки кэша: у живых проектов в кэше лежит только аудио.
+        fast_skip_transcribe = bool(cp.get("transcribed")) and Path(
+            str(cp.get("transcript_path") or "")
+        ).is_file()
+        video_path, fast_duration, fast_sections, fast_ranges = prepare_live_sections(
+            config, src, job_temp, ffmpeg_dir,
+            log=log, on_progress=on_progress, emit_cp=_emit_cp,
+            temp_files=temp_files, cancel_event=cancel_event,
+            register_process=register_process,
+            unregister_process=unregister_process,
+            skip_transcribe=fast_skip_transcribe,
+        )
+        _emit_cp(downloaded=True, effective_source_mode=effective_source_mode)
+        log("Быстрый живой режим: полный VOD не скачивается")
+    elif (
+        config.is_url
         and cached_media is not None
         and cached_media.is_file()
         and not cached_media.name.endswith((".part", ".ytdl"))
@@ -177,7 +305,7 @@ def run_job(
     ):
         video_path = cached_media
         temp_files.append(video_path)
-        log(f"Чекпоинт: исходник найден на диске ({video_path.name}), пропускаю скачивание")
+        log(f"Чекпоинт: исходник найден на диске ({cached_media.name}), пропускаю скачивание")
         on_progress("Исходник найден на диске…", 0.2)
     elif config.is_url and effective_source_mode == "stream":
         # Экономный VOD-пайплайн: шаг 1 - только звук для анализа.
@@ -224,6 +352,8 @@ def run_job(
 
     on_progress("Анализ видео…", 0.2)
     duration = splitter.probe_duration(config.ffprobe, video_path)
+    if fast_duration > 0:
+        duration = fast_duration
 
     cfg = ai.load_config()
     events = None
@@ -613,26 +743,29 @@ def run_job(
     elif config.subs_enabled:
         log("Речь не распознана - субтитры пропущены")
 
-    clip_sources = None
+    clip_sources = fast_sections
     if config.is_url and effective_source_mode == "stream":
         # Шаг 2: видео только фрагментами ±2 с вокруг выбранных клипов.
         # Субтитры уже собраны по исходной шкале; дальше таймкоды клипов
         # становятся относительными начала своего фрагмента.
-        on_progress("Скачивание фрагментов видео…", 0.65)
-        ranges = [(max(0.0, s.start - 2.0), min(duration, s.end + 2.0))
-                  for s in segments]
-        clip_sources = download_sections(
-            src, job_temp, ffmpeg_dir, ranges,
-            log=log, cancel_event=cancel_event,
-            status_cb=lambda msg, frac: on_progress(msg, 0.65 + (frac or 0.0) * 0.15),
-            register_process=register_process,
-            unregister_process=unregister_process,
-            max_quality=config.max_quality,
-        )
-        temp_files.extend(clip_sources)
+        ranges = fast_ranges
+        if ranges is None:
+            ranges = [(max(0.0, s.start - 2.0), min(duration, s.end + 2.0))
+                      for s in segments]
+        if clip_sources is None:
+            on_progress("Скачивание фрагментов видео…", 0.65)
+            clip_sources = download_sections(
+                src, job_temp, ffmpeg_dir, ranges,
+                log=log, cancel_event=cancel_event,
+                status_cb=lambda msg, frac: on_progress(msg, 0.65 + (frac or 0.0) * 0.15),
+                register_process=register_process,
+                unregister_process=unregister_process,
+                max_quality=config.max_quality,
+            )
+            temp_files.extend(clip_sources)
+            log(f"Фрагменты скачаны: {len(clip_sources)} шт. (экономный режим)")
         segments = [splitter.Segment(s.start - r[0], s.end - r[0])
                     for s, r in zip(segments, ranges)]
-        log(f"Фрагменты скачаны: {len(clip_sources)} шт. (экономный режим)")
 
     if config.crop_mode == "split" and config.split is not None and config.auto_detect_webcam:
         saved_reg = cp.get("webcam_region")
@@ -721,6 +854,7 @@ def run_job(
         pre_crop=pre_crop,
         retention_preset=config.retention_preset,
         retention_cache_dir=job_temp / "retention_bg",
+        retention_seeds=[retention_bg.clip_seed_for_start(m["start"]) for m in metas],
         audio_stream_index=config.audio_stream_index,
     )
     return JobResult(paths=results, metas=metas, temp_files=temp_files, duration=duration)

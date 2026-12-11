@@ -9,6 +9,7 @@ import contextlib
 import gc
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -552,44 +553,69 @@ def transcribe_words(
         if progress:
             progress(f"Анализ аудио и VAD ({model_size})…", 0.02)
         beam = 1 if dev_label == "cpu" else 2
-        segments, info = mdl.transcribe(
-            input_media,
-            language=language,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-            beam_size=beam,
-        )
-        total_dur = max(0.0, float(duration or getattr(info, "duration", 0.0) or 0.0))
-        out_words: list[Word] = []
-        last_report = 0.0
-        last_progress_t = 0.0
-        t0 = time.monotonic()
-        for segment in segments:
-            if cancel_event is not None and cancel_event.is_set():
-                raise CancelledError("Транскрибация отменена пользователем")
-            for w in segment.words or []:
-                text = w.word.strip()
-                if text:
-                    out_words.append(Word(w.start, w.end, text))
-            now = time.monotonic()
-            if progress and (now - last_progress_t >= 0.5):
-                last_progress_t = now
-                elapsed = max(0.2, now - t0)
-                speed_x = segment.end / elapsed
-                if total_dur > 0:
-                    frac = min(1.0, segment.end / total_dur)
-                    eta = max(0.0, (total_dur - segment.end) / max(0.05, speed_x))
-                    progress(
-                        f"Речь ({model_size}): {_fmt_mmss(segment.end)} / {_fmt_mmss(total_dur)} "
-                        f"({frac:.0%}) · {speed_x:.1f}× realtime · ETA {_fmt_mmss(eta)}",
-                        frac,
-                    )
-                else:
-                    progress(f"Речь ({model_size}): {_fmt_mmss(segment.end)} · {speed_x:.1f}× realtime", 0.5)
-            if segment.end - last_report >= 30:
-                log(f"Распознано до {segment.end:.0f} сек…")
-                last_report = segment.end
+
+        # VAD и декодирование длинной дорожки занимают минуты и не отдают
+        # промежуточных сегментов: держим статус «живым», показывая время,
+        # иначе интерфейс выглядит зависшим на названии модели.
+        hb_stop = threading.Event()
+
+        def _heartbeat() -> None:
+            started = time.monotonic()
+            total_label = _fmt_mmss(duration) if duration and duration > 0 else ""
+            tail = f" · аудио {total_label}" if total_label else ""
+            while not hb_stop.wait(2.0):
+                elapsed = time.monotonic() - started
+                progress(
+                    f"Анализ аудио и VAD ({model_size}): идёт подготовка, {_fmt_mmss(elapsed)}{tail}…",
+                    0.02,
+                )
+
+        if progress:
+            threading.Thread(
+                target=_heartbeat, name="whisper-vad-heartbeat", daemon=True
+            ).start()
+        try:
+            segments, info = mdl.transcribe(
+                input_media,
+                language=language,
+                word_timestamps=True,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 500},
+                beam_size=beam,
+            )
+            total_dur = max(0.0, float(duration or getattr(info, "duration", 0.0) or 0.0))
+            out_words: list[Word] = []
+            last_report = 0.0
+            last_progress_t = 0.0
+            t0 = time.monotonic()
+            for segment in segments:
+                hb_stop.set()
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("Транскрибация отменена пользователем")
+                for w in segment.words or []:
+                    text = w.word.strip()
+                    if text:
+                        out_words.append(Word(w.start, w.end, text))
+                now = time.monotonic()
+                if progress and (now - last_progress_t >= 0.5):
+                    last_progress_t = now
+                    elapsed = max(0.2, now - t0)
+                    speed_x = segment.end / elapsed
+                    if total_dur > 0:
+                        frac = min(1.0, segment.end / total_dur)
+                        eta = max(0.0, (total_dur - segment.end) / max(0.05, speed_x))
+                        progress(
+                            f"Речь ({model_size}): {_fmt_mmss(segment.end)} / {_fmt_mmss(total_dur)} "
+                            f"({frac:.0%}) · {speed_x:.1f}× realtime · ETA {_fmt_mmss(eta)}",
+                            frac,
+                        )
+                    else:
+                        progress(f"Речь ({model_size}): {_fmt_mmss(segment.end)} · {speed_x:.1f}× realtime", 0.5)
+                if segment.end - last_report >= 30:
+                    log(f"Распознано до {segment.end:.0f} сек…")
+                    last_report = segment.end
+        finally:
+            hb_stop.set()
         return out_words, info
 
     tmp_wav: Path | None = None

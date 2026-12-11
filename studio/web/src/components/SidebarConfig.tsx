@@ -1,8 +1,8 @@
 ﻿import React from "react";
-import { Film, FolderKanban, Radio, Scissors, Settings } from "lucide-react";
+import { Film, FolderKanban, Radio, Scissors, Settings, Zap } from "lucide-react";
 import type { HealthInfo } from "../types";
 
-export type NavTab = "studio" | "projects" | "streamers" | "settings";
+export type NavTab = "studio" | "projects" | "live" | "streamers" | "settings";
 
 interface Props {
   tab: NavTab;
@@ -13,6 +13,7 @@ interface Props {
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
   { id: "studio", label: "Студия", icon: <Film className="w-4 h-4 stroke-[1.5]" /> },
   { id: "projects", label: "Проекты", icon: <FolderKanban className="w-4 h-4 stroke-[1.5]" /> },
+  { id: "live", label: "Live", icon: <Zap className="w-4 h-4 stroke-[1.5]" /> },
   { id: "streamers", label: "Стримеры", icon: <Radio className="w-4 h-4 stroke-[1.5]" /> },
   { id: "settings", label: "Настройки", icon: <Settings className="w-4 h-4 stroke-[1.5]" /> },
 ];

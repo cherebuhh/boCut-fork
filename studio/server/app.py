@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from core import ai, downloader, hardware, paths, publisher, retention_bg, runtime, source_cache, splitter, webcam_detect, youtube_auth
 from core.transcriber import KARAOKE_ACCENTS, SUBTITLE_FONTS
 from studio.server import auth as server_auth
-from studio.server import scheduler, streamers
+from studio.server import live, scheduler, streamers
 from studio.server.config_bridge import (
     default_studio_config,
     get_masked_settings,
@@ -47,7 +47,8 @@ class ProjectCreateReq(BaseModel):
 
 
 class ProjectPatchReq(BaseModel):
-    title: str
+    title: str | None = None
+    config: dict[str, Any] | None = None
 
 
 class ResumeReq(BaseModel):
@@ -170,6 +171,18 @@ class StreamerCheckReq(BaseModel):
     streamer_id: str | None = None
 
 
+class LiveSessionCreateReq(BaseModel):
+    url: str
+    clip_len: float = 60.0
+    pre_roll: float = 10.0
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class LiveMarkCreateReq(BaseModel):
+    session_id: str | None = None
+    note: str = ""
+
+
 class PrioritizeReq(BaseModel):
     force_now: bool = False
 
@@ -187,6 +200,8 @@ def create_app(
     manager = job_manager or JobManager(studio_db)
     exporter = tg_exporter or TgExporter(studio_db)
     poller = streamers.StreamerPoller(studio_db, manager)
+    live_poller = live.LiveSessionPoller(studio_db, manager)
+    live_hotkey = live.create_hotkey(studio_db)
     dist_dir = web_dist if web_dist is not None else WEB_DIST_DIR
     resolved_token = server_auth.resolve_api_token(api_token)
     eff_port = server_port
@@ -226,9 +241,13 @@ def create_app(
         except Exception:
             pass
         poller.start()
+        live_poller.start()
+        live_hotkey.start()
         try:
             yield
         finally:
+            live_hotkey.stop()
+            live_poller.stop()
             poller.stop()
 
     app = FastAPI(title="boCut Studio API", version=runtime.APP_VERSION, lifespan=lifespan)
@@ -267,6 +286,8 @@ def create_app(
     app.state.jobs = manager
     app.state.tg_exporter = exporter
     app.state.streamer_poller = poller
+    app.state.live_poller = live_poller
+    app.state.live_hotkey = live_hotkey
     app.state.bot_proc = None
     app.state.bot_log = None
 
@@ -494,10 +515,19 @@ def create_app(
         proj = studio_db.get_project(project_id)
         if not proj:
             raise HTTPException(status_code=404, detail="Проект не найден")
-        clean_title = paths.sanitize_windows_name(req.title, max_len=120, fallback="")
-        if not clean_title:
-            raise HTTPException(status_code=400, detail="Название проекта не может быть пустым")
-        updated = studio_db.update_project(project_id, title=clean_title)
+        updates: dict[str, Any] = {}
+        if req.title is not None:
+            clean_title = paths.sanitize_windows_name(req.title, max_len=120, fallback="")
+            if not clean_title:
+                raise HTTPException(status_code=400, detail="Название проекта не может быть пустым")
+            updates["title"] = clean_title
+        if req.config:
+            merged_cfg = dict(proj.get("config") or {})
+            merged_cfg.update(req.config)
+            updates["config"] = merged_cfg
+        if not updates:
+            return {"project": _enrich_proj(proj)}
+        updated = studio_db.update_project(project_id, **updates)
         return {"project": _enrich_proj(updated or proj)}
 
     @app.post("/api/jobs/{project_id}/prioritize")
@@ -560,12 +590,35 @@ def create_app(
             "queued_jobs": snap["queued_jobs"],
         }
 
+    def _remember_webcam_override(project_id: str, overrides: dict | None) -> None:
+        """Запоминает выбранную область вебки в настройках проекта.
+
+        Иначе следующий перерендер без явных overrides снова возьмёт старый
+        снапшот и включит авто-поиск вебки.
+        """
+        if not overrides:
+            return
+        patch = {
+            k: overrides[k]
+            for k in ("webcam_region", "webcam_locked")
+            if overrides.get(k) is not None
+        }
+        if not patch:
+            return
+        proj = studio_db.get_project(project_id)
+        if not proj:
+            return
+        cfg = dict(proj.get("config") or {})
+        cfg.update(patch)
+        studio_db.update_project(project_id, config=cfg)
+
     @app.post("/api/projects/{project_id}/rerender-all")
     def rerender_all_clips(project_id: str, req: BatchRerenderReq | None = Body(default=None)) -> dict:
         if not studio_db.get_project(project_id):
             raise HTTPException(status_code=404, detail="Проект не найден")
         clip_ids = req.clip_ids if req is not None else None
         overrides = req.overrides if req is not None else {}
+        _remember_webcam_override(project_id, overrides)
         try:
             batch = manager.start_batch_rerender(
                 project_id,
@@ -1075,6 +1128,7 @@ def create_app(
             updated = manager.rerender_clip_async(clip_id, overrides=req.overrides)
         except KeyError:
             raise HTTPException(status_code=404, detail="Клип не найден")
+        _remember_webcam_override(str(clip.get("project_id") or ""), req.overrides)
         return {"clip": updated}
 
     @app.get("/api/publish/accounts")
@@ -1221,17 +1275,60 @@ def create_app(
             raise HTTPException(status_code=500, detail=f"Ошибка тест-рендера: {exc}")
 
     # --------------------------------------------------------------- webcam
-    def _resolve_probe_source(raw_source: str, project_id: str | None) -> str:
+    def _resolve_probe_source(
+        raw_source: str, project_id: str | None, base_time: float | None = None
+    ) -> tuple[str, float]:
+        """Возвращает (видео-источник, сдвиг времени).
+
+        У живых проектов (stream_vod) общий исходник — только аудио для распознавания,
+        поэтому кадр берём из видеофрагмента нужного клипа.
+        """
         src = raw_source.strip()
+        try:
+            ffprobe = check_system().ffprobe
+        except Exception:
+            ffprobe = ""
+
+        def _has_video(path: Path) -> bool:
+            if not path.is_file():
+                return False
+            try:
+                proc = run_hidden(
+                    [ffprobe, "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+                    capture_output=True, text=True, errors="replace", timeout=30,
+                )
+                return bool((proc.stdout or "").strip())
+            except Exception:
+                return True
+
         if project_id:
             proj = studio_db.get_project(project_id)
-            if proj and proj.get("source_media_path"):
-                local_media = Path(proj["source_media_path"])
-                if local_media.is_file():
-                    return str(local_media)
+            if proj:
+                local_media = Path(str(proj.get("source_media_path") or ""))
+                if _has_video(local_media):
+                    return str(local_media), 0.0
+                best: tuple[Path, float, float] | None = None
+                for clip in studio_db.list_clips(project_id):
+                    frag = Path(str(clip.get("source_media_path") or ""))
+                    if not _has_video(frag):
+                        continue
+                    start_abs = float(clip.get("start_sec") or 0.0) - float(
+                        clip.get("rel_start_sec") or 0.0
+                    )
+                    try:
+                        frag_dur = splitter.probe_duration(ffprobe, frag)
+                    except Exception:
+                        frag_dur = 60.0
+                    if base_time is not None and start_abs <= float(base_time) <= start_abs + frag_dur:
+                        return str(frag), start_abs
+                    if best is None or frag_dur > best[2]:
+                        best = (frag, start_abs, frag_dur)
+                if best is not None:
+                    return str(best[0]), best[1]
         if not src:
             raise HTTPException(status_code=400, detail="Укажите источник видео")
-        return src
+        return src, 0.0
 
     def _encode_probe_frame(frame) -> tuple[Path, str, int, int]:
         import cv2
@@ -1249,12 +1346,13 @@ def create_app(
 
     @app.post("/api/webcam/frame")
     def webcam_grab_frame(req: WebcamDetectReq) -> dict:
-        src = _resolve_probe_source(req.source, req.project_id)
+        src, time_shift = _resolve_probe_source(req.source, req.project_id, req.base_time)
+        base_time = None if req.base_time is None else max(0.0, float(req.base_time) - time_shift)
         try:
             sysinfo = check_system()
             ff_dir = Path(sysinfo.ffmpeg).parent
             frames = webcam_detect.grab_probe_frames(
-                src, count=1, ffmpeg_location=ff_dir, base_time=req.base_time,
+                src, count=1, ffmpeg_location=ff_dir, base_time=base_time,
                 log=lambda m: log.info("webcam: %s", m),
             )
             if not frames:
@@ -1275,12 +1373,13 @@ def create_app(
 
     @app.post("/api/webcam/auto-detect")
     def webcam_auto_detect(req: WebcamDetectReq) -> dict:
-        src = _resolve_probe_source(req.source, req.project_id)
+        src, time_shift = _resolve_probe_source(req.source, req.project_id, req.base_time)
+        base_time = None if req.base_time is None else max(0.0, float(req.base_time) - time_shift)
         try:
             sysinfo = check_system()
             ff_dir = Path(sysinfo.ffmpeg).parent
             frames = webcam_detect.grab_probe_frames(
-                src, count=4, ffmpeg_location=ff_dir, base_time=req.base_time,
+                src, count=4, ffmpeg_location=ff_dir, base_time=base_time,
                 log=lambda m: log.info("webcam: %s", m),
             )
             if not frames:
@@ -1790,6 +1889,117 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return {"project": proj, "streamer": studio_db.get_streamer(streamer_id)}
+
+    # --------------------------------------------------------------- live
+    def _live_payload() -> dict:
+        sessions = studio_db.list_live_sessions()
+        for session in sessions:
+            marks = studio_db.list_live_marks(session["id"])
+            session["marks"] = marks
+            session["marks_count"] = len(marks)
+            if session.get("status") == "processing" and session.get("project_id"):
+                proj = studio_db.get_project(session["project_id"])
+                if proj:
+                    pstatus = str(proj.get("status") or "")
+                    if pstatus == "ready":
+                        session["status"] = "done"
+                    elif pstatus in ("error", "failed", "cancelled"):
+                        session["status"] = "error"
+                        session["error_text"] = (
+                            session.get("error_text") or proj.get("error_text") or ""
+                        )
+            if session.get("status") == "done":
+                # Готовый проект: метки уже не «в нарезке», не показываем старый статус.
+                for mark in session["marks"]:
+                    if mark.get("status") == "queued":
+                        mark["status"] = "done"
+        return {
+            "sessions": sessions,
+            "hotkey": {
+                "spec": live.hotkey_spec(),
+                "registered": live_hotkey.registered,
+                "error": live_hotkey.error,
+            },
+        }
+
+    @app.get("/api/live")
+    def live_state() -> dict:
+        return _live_payload()
+
+    @app.post("/api/live/sessions")
+    def create_live_session(req: LiveSessionCreateReq) -> dict:
+        try:
+            session = live.create_session(
+                studio_db, req.url, req.clip_len, req.pre_roll, req.config
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)[:300])
+        payload = _live_payload()
+        payload["session"] = session
+        return payload
+
+    @app.delete("/api/live/sessions/{session_id}")
+    def delete_live_session(session_id: str) -> dict:
+        if not studio_db.delete_live_session(session_id):
+            raise HTTPException(status_code=404, detail="Live-сессия не найдена")
+        payload = _live_payload()
+        payload["deleted"] = True
+        return payload
+
+    @app.post("/api/live/sessions/{session_id}/check")
+    def check_live_session(session_id: str) -> dict:
+        try:
+            session = live.refresh_session(studio_db, manager, session_id)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)[:300])
+        if session is None:
+            raise HTTPException(status_code=404, detail="Live-сессия не найдена")
+        payload = _live_payload()
+        payload["session"] = session
+        return payload
+
+    @app.post("/api/live/sessions/{session_id}/finalize")
+    def finalize_live_session(session_id: str) -> dict:
+        session = studio_db.get_live_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Live-сессия не найдена")
+        if session.get("status") == "live":
+            raise HTTPException(
+                status_code=409,
+                detail="Эфир ещё идёт — нарезка запустится автоматически после его конца",
+            )
+        try:
+            project = live.finalize_session(studio_db, manager, session)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)[:300])
+        if project is None:
+            raise HTTPException(
+                status_code=409,
+                detail="VOD ещё не появился или не было меток — попробуй позже",
+            )
+        payload = _live_payload()
+        payload["project"] = project
+        return payload
+
+    @app.post("/api/live/marks")
+    def create_live_mark(req: LiveMarkCreateReq) -> dict:
+        try:
+            res = live.add_mark(studio_db, req.session_id, req.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        payload = _live_payload()
+        payload["mark"] = res["mark"]
+        return payload
+
+    @app.delete("/api/live/marks/{mark_id}")
+    def delete_live_mark(mark_id: str) -> dict:
+        if not studio_db.delete_live_mark(mark_id):
+            raise HTTPException(status_code=404, detail="Метка не найдена")
+        payload = _live_payload()
+        payload["deleted"] = True
+        return payload
 
     # ------------------------------------------------------- static frontend
     if dist_dir.is_dir() and (dist_dir / "index.html").is_file():

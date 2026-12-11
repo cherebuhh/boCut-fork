@@ -242,6 +242,38 @@ class StudioDB:
                     last_error TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS live_sessions (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    platform TEXT NOT NULL DEFAULT 'twitch',
+                    channel TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    stream_started_at TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'live',
+                    clip_len REAL NOT NULL DEFAULT 60,
+                    pre_roll REAL NOT NULL DEFAULT 10,
+                    ended_at TEXT NOT NULL DEFAULT '',
+                    vod_url TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT '',
+                    error_text TEXT NOT NULL DEFAULT '',
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_live_sessions_status
+                    ON live_sessions(status, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS live_marks (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+                    marked_at TEXT NOT NULL,
+                    offset_sec REAL,
+                    note TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_live_marks_session
+                    ON live_marks(session_id, offset_sec);
                 """
             )
             s_cols = {r["name"] for r in conn.execute("PRAGMA table_info(streamers)").fetchall()}
@@ -249,6 +281,10 @@ class StudioDB:
                 conn.execute("ALTER TABLE streamers ADD COLUMN new_vod_found INTEGER NOT NULL DEFAULT 0")
             if "last_error" not in s_cols:
                 conn.execute("ALTER TABLE streamers ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+
+            l_cols = {r["name"] for r in conn.execute("PRAGMA table_info(live_sessions)").fetchall()}
+            if l_cols and "ended_at" not in l_cols:
+                conn.execute("ALTER TABLE live_sessions ADD COLUMN ended_at TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _row_to_project(row: sqlite3.Row) -> dict:
@@ -938,4 +974,201 @@ class StudioDB:
     def delete_streamer(self, streamer_id: str) -> bool:
         with self._tx() as conn:
             cur = conn.execute("DELETE FROM streamers WHERE id = ?", (streamer_id,))
+        return cur.rowcount > 0
+
+    # --------------------------------------------------------- live sessions
+    @staticmethod
+    def _row_to_live_session(row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"],
+            "url": row["url"],
+            "platform": row["platform"],
+            "channel": row["channel"],
+            "title": row["title"],
+            "stream_started_at": row["stream_started_at"],
+            "status": row["status"],
+            "clip_len": float(row["clip_len"] or 60.0),
+            "pre_roll": float(row["pre_roll"] or 0.0),
+            "ended_at": row["ended_at"],
+            "vod_url": row["vod_url"],
+            "project_id": row["project_id"],
+            "error_text": row["error_text"],
+            "config": _loads(row["config_json"], {}),
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _row_to_live_mark(row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"],
+            "session_id": row["session_id"],
+            "marked_at": row["marked_at"],
+            "offset_sec": None if row["offset_sec"] is None else float(row["offset_sec"]),
+            "note": row["note"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+        }
+
+    def create_live_session(
+        self,
+        url: str,
+        channel: str = "",
+        title: str = "",
+        stream_started_at: str = "",
+        platform: str = "twitch",
+        clip_len: float = 60.0,
+        pre_roll: float = 10.0,
+        config: dict | None = None,
+        status: str = "live",
+        session_id: str | None = None,
+    ) -> dict:
+        sid = session_id or secrets.token_hex(6)
+        now = _now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_sessions
+                    (id, url, platform, channel, title, stream_started_at, status,
+                     clip_len, pre_roll, vod_url, project_id, error_text,
+                     config_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)
+                """,
+                (
+                    sid,
+                    url.strip(),
+                    platform.strip().lower() or "twitch",
+                    channel.strip(),
+                    title.strip(),
+                    stream_started_at.strip(),
+                    status.strip() or "live",
+                    max(5.0, float(clip_len or 60.0)),
+                    max(0.0, float(pre_roll or 0.0)),
+                    _dumps(config or {}),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM live_sessions WHERE id = ?", (sid,)).fetchone()
+        return self._row_to_live_session(row)
+
+    def list_live_sessions(self) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM live_sessions ORDER BY created_at DESC"
+            ).fetchall()
+        return [self._row_to_live_session(r) for r in rows]
+
+    def get_live_session(self, session_id: str) -> dict | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM live_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return self._row_to_live_session(row) if row else None
+
+    def update_live_session(self, session_id: str, **fields) -> dict | None:
+        allowed_str = {
+            "url", "platform", "channel", "title", "stream_started_at",
+            "status", "vod_url", "project_id", "error_text", "ended_at",
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in fields.items():
+            if k == "config":
+                sets.append("config_json = ?")
+                vals.append(_dumps(v or {}))
+            elif k == "clip_len":
+                sets.append("clip_len = ?")
+                vals.append(max(5.0, float(v or 60.0)))
+            elif k == "pre_roll":
+                sets.append("pre_roll = ?")
+                vals.append(max(0.0, float(v or 0.0)))
+            elif k in allowed_str:
+                sets.append(f"{k} = ?")
+                vals.append(str(v or ""))
+        if not sets:
+            return self.get_live_session(session_id)
+        vals.append(session_id)
+        with self._tx() as conn:
+            conn.execute(
+                f"UPDATE live_sessions SET {', '.join(sets)} WHERE id = ?", vals
+            )
+            row = conn.execute(
+                "SELECT * FROM live_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return self._row_to_live_session(row) if row else None
+
+    def delete_live_session(self, session_id: str) -> bool:
+        with self._tx() as conn:
+            conn.execute("DELETE FROM live_marks WHERE session_id = ?", (session_id,))
+            cur = conn.execute("DELETE FROM live_sessions WHERE id = ?", (session_id,))
+        return cur.rowcount > 0
+
+    def add_live_mark(
+        self,
+        session_id: str,
+        marked_at: str,
+        offset_sec: float | None = None,
+        note: str = "",
+        status: str = "pending",
+        mark_id: str | None = None,
+    ) -> dict:
+        mid = mark_id or secrets.token_hex(6)
+        now = _now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_marks
+                    (id, session_id, marked_at, offset_sec, note, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    session_id,
+                    marked_at,
+                    None if offset_sec is None else float(offset_sec),
+                    note.strip(),
+                    status.strip() or "pending",
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM live_marks WHERE id = ?", (mid,)).fetchone()
+        return self._row_to_live_mark(row)
+
+    def list_live_marks(self, session_id: str) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM live_marks WHERE session_id = ?
+                ORDER BY COALESCE(offset_sec, 1e12), created_at
+                """,
+                (session_id,),
+            ).fetchall()
+        return [self._row_to_live_mark(r) for r in rows]
+
+    def update_live_mark(self, mark_id: str, **fields) -> dict | None:
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in fields.items():
+            if k == "offset_sec":
+                sets.append("offset_sec = ?")
+                vals.append(None if v is None else float(v))
+            elif k == "note":
+                sets.append("note = ?")
+                vals.append(str(v or ""))
+            elif k == "status":
+                sets.append("status = ?")
+                vals.append(str(v or "pending"))
+            elif k == "marked_at":
+                sets.append("marked_at = ?")
+                vals.append(str(v or ""))
+        if not sets:
+            return None
+        vals.append(mark_id)
+        with self._tx() as conn:
+            conn.execute(f"UPDATE live_marks SET {', '.join(sets)} WHERE id = ?", vals)
+            row = conn.execute("SELECT * FROM live_marks WHERE id = ?", (mark_id,)).fetchone()
+        return self._row_to_live_mark(row) if row else None
+
+    def delete_live_mark(self, mark_id: str) -> bool:
+        with self._tx() as conn:
+            cur = conn.execute("DELETE FROM live_marks WHERE id = ?", (mark_id,))
         return cur.rowcount > 0

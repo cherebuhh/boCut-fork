@@ -414,6 +414,51 @@ export interface Streamer {
   created_at: string;
 }
 
+export interface LiveMark {
+  id: string;
+  session_id: string;
+  marked_at: string;
+  offset_sec: number | null;
+  note: string;
+  status: string;
+  created_at: string;
+}
+
+export interface LiveSession {
+  id: string;
+  url: string;
+  platform: string;
+  channel: string;
+  title: string;
+  stream_started_at: string;
+  status: string;
+  clip_len: number;
+  pre_roll: number;
+  ended_at: string;
+  vod_url: string;
+  project_id: string;
+  error_text: string;
+  config: Partial<StudioConfig>;
+  created_at: string;
+  marks?: LiveMark[];
+  marks_count?: number;
+}
+
+export interface LiveHotkey {
+  spec: string;
+  registered: boolean;
+  error: string;
+}
+
+export interface LiveState {
+  sessions: LiveSession[];
+  hotkey: LiveHotkey;
+  session?: LiveSession;
+  mark?: LiveMark;
+  project?: Project;
+  deleted?: boolean;
+}
+
 declare global {
   interface Window {
     pywebview?: {

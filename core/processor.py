@@ -885,6 +885,7 @@ def render_clips(
     pre_crop: str | None = None,
     retention_preset: str | None = None,
     retention_cache_dir: Path | None = None,
+    retention_seeds: list[int] | None = None,
     audio_stream_index: int | None = None,
     on_crop_path: Callable[[int, dict | None], None] | None = None,
     measured_loudness_list: list[dict | None] | None = None,
@@ -926,20 +927,8 @@ def render_clips(
             plans.append(window)
     if cancel_event is not None and cancel_event.is_set():
         raise CancelledError("Рендер отменён пользователем")
-    retention_video_path: Path | None = None
-    if retention_preset:
-        _, h_bot = split_heights(split.cam_pct if split is not None else 50)
-        max_seg_dur = max((s.duration for s in segments), default=30.0)
-        retention_video_path = retention_bg.ensure_retention_clip(
-            retention_preset,
-            min_duration=max_seg_dur,
-            ffmpeg=ffmpeg,
-            width=WIDTH,
-            height=h_bot,
-            cache_dir=retention_cache_dir,
-            cancel_event=cancel_event,
-            log=log,
-        )
+    retention_h_bot = split_heights(split.cam_pct if split is not None else 50)[1]
+    retention_max_dur = max((s.duration for s in segments), default=30.0)
     active_encoder = encoder
     active_preset = ffmpeg_preset
     if active_encoder != "libx264" and len(segments) > 0 and run_preflight:
@@ -981,6 +970,24 @@ def render_clips(
             f"Клип {index + 1}/{total}: {format_ts(segment.start)} - {format_ts(segment.end)} "
             f"({segment.duration:.1f} сек)"
         )
+        retention_video_i: Path | None = None
+        if retention_preset:
+            seed = (
+                int(retention_seeds[index])
+                if retention_seeds is not None and index < len(retention_seeds)
+                else 42 + index
+            )
+            retention_video_i = retention_bg.ensure_retention_clip(
+                retention_preset,
+                min_duration=retention_max_dur,
+                ffmpeg=ffmpeg,
+                width=WIDTH,
+                height=retention_h_bot,
+                cache_dir=retention_cache_dir,
+                seed=seed,
+                cancel_event=cancel_event,
+                log=log,
+            )
         source = Path(clip_sources[index]) if clip_sources else Path(input_path)
         path = crop_paths[index] if (crop_paths and index < len(crop_paths)) else None
         if crop_mode == "auto" and path is None:
@@ -1038,7 +1045,7 @@ def render_clips(
                 ffmpeg_threads=ffmpeg_threads, ffmpeg_preset=preset_name,
                 censor_intervals=cens_i,
                 pre_crop=pre_crop,
-                retention_video=retention_video_path,
+                retention_video=retention_video_i,
                 audio_stream_index=audio_stream_index,
             )
             try:
