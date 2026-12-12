@@ -56,6 +56,30 @@ def test_release_info_without_installer() -> None:
     assert info["update_available"] is True
 
 
+def test_install_root_uses_install_marker(tmp_path, monkeypatch) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / ".bocut_install.json").write_text(
+        '{"install_dir": "' + str(app_dir).replace("\\", "\\\\") + '"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(updater.runtime, "app_dir", lambda: app_dir)
+    monkeypatch.setattr(updater.runtime, "is_frozen", lambda: False)
+
+    assert updater.install_root() == tmp_path
+    assert updater.install_supported() is True
+
+
+def test_install_root_prefers_launcher(tmp_path, monkeypatch) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (tmp_path / "boCut.vbs").write_text("", encoding="utf-8")
+    monkeypatch.setattr(updater.runtime, "app_dir", lambda: app_dir)
+    monkeypatch.setattr(updater.runtime, "is_frozen", lambda: False)
+
+    assert updater.install_root() == tmp_path
+
+
 def test_update_manager_rejects_download_before_check() -> None:
     manager = updater.UpdateManager()
     try:

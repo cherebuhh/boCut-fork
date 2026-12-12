@@ -117,14 +117,32 @@ def _api_get(url: str, timeout: float) -> dict:
     return data
 
 
+def _has_launcher(folder: Path) -> bool:
+    return (folder / "boCut.vbs").is_file() or (folder / "START.bat").is_file()
+
+
 def install_root() -> Path | None:
-    """Папка установки (рядом с app/), если там есть лаунчер."""
+    """Папка установки: рядом с app/ есть лаунчер.
+
+    Для dev-копии с маркером установки (``.bocut_install.json``) лаунчера может
+    ещё не быть — тогда считаем корнем родительскую папку, чтобы первый же
+    апдейт создал ``runtime`` и ``boCut.vbs``.
+    """
     base = runtime.app_dir()
-    for candidate in (base.parent, base if runtime.is_frozen() else None):
-        if candidate is None:
-            continue
-        if (candidate / "boCut.vbs").is_file() or (candidate / "START.bat").is_file():
-            return candidate
+    parent = base.parent
+    if _has_launcher(parent):
+        return parent
+    if runtime.is_frozen() and _has_launcher(base):
+        return base
+    try:
+        marker = base / ".bocut_install.json"
+        if marker.is_file():
+            info = json.loads(marker.read_text(encoding="utf-8"))
+            install_dir = str((info or {}).get("install_dir") or "").strip()
+            if install_dir and Path(install_dir).resolve(strict=False) == base.resolve(strict=False):
+                return parent
+    except (OSError, ValueError):
+        pass
     return None
 
 
