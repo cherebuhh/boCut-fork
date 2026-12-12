@@ -662,8 +662,19 @@ def main() -> None:
             background_color="#0D0F14",
         )
         js_api.bind(window)
+
+        def _ensure_window_visible() -> None:
+            # Если процесс запущен с STARTF_USESHOWWINDOW/SW_HIDE (например,
+            # wscript Run(..., 0)), первый Show() окна может унаследовать
+            # скрытое состояние. Принудительно показываем окно после старта.
+            time.sleep(1.0)
+            try:
+                window.show()
+            except Exception:
+                logging.getLogger("studio").debug("Не удалось принудительно показать окно", exc_info=True)
+
         try:
-            webview.start(icon=str(icon) if icon.is_file() else None)
+            webview.start(_ensure_window_visible, icon=str(icon) if icon.is_file() else None)
         finally:
             server.should_exit = True
             bot_proc = getattr(fastapi_app.state, "bot_proc", None)
