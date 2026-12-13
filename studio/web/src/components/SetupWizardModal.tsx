@@ -75,7 +75,19 @@ export const SetupWizardModal: React.FC<Props> = ({
     setPresetSavedMsg("");
     setSavingPreset(false);
     setPresetName("");
-  }, [open, initialConfig]);
+    // Сбрасываем черновик только при открытии мастера. Иначе любой ре-рендер
+    // App (например, после выбора вебки) затирал выбранную компоновку 9:16.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !initialConfig.webcam_locked) return;
+    setDraft((prev) => ({
+      ...prev,
+      webcam_region: initialConfig.webcam_region,
+      webcam_locked: true,
+    }));
+  }, [open, initialConfig.webcam_locked, initialConfig.webcam_region]);
 
   useEffect(() => {
     if (!open || isRerender) {

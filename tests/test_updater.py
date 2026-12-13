@@ -46,7 +46,7 @@ def test_release_info_picks_installer_and_digest() -> None:
 
 def test_release_info_without_installer() -> None:
     payload = {
-        "tag_name": "v1.1.8",
+        "tag_name": "v9.9.9",
         "assets": [{"name": "source.zip", "size": 1}],
     }
 

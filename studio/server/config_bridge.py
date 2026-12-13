@@ -127,11 +127,27 @@ def build_banner_settings(cfg: dict) -> BannerSettings | None:
     )
 
 
+def _normalize_crop_mode(raw: Any) -> str:
+    """Приводит значение компоновки к одному из режимов pipeline.
+
+    Старые пресеты и локализованные подписи могли сохранять ``Вебка + экран``
+    вместо ``split``. Без нормализации такой режим молча превращался в blur.
+    """
+    val = str(raw or "blur").strip().lower()
+    if val in ("split", "split_cam", "webcam", "webcam_split", "вебка", "вебка + экран"):
+        return "split"
+    if val in ("auto", "smart", "face"):
+        return "auto"
+    if val in ("center", "centre"):
+        return "center"
+    return "blur"
+
+
 def build_split_settings(cfg: dict) -> SplitSettings | None:
-    if cfg.get("crop_mode") != "split":
+    if _normalize_crop_mode(cfg.get("crop_mode")) != "split":
         return None
     reg = cfg.get("webcam_region") or [0.69, 0.66, 0.30, 0.33]
-    if len(reg) != 4:
+    if not isinstance(reg, (list, tuple)) or len(reg) != 4:
         reg = [0.69, 0.66, 0.30, 0.33]
     return SplitSettings(
         region=tuple(float(v) for v in reg),
@@ -163,7 +179,7 @@ def build_job_config(
         pipeline_source_mode = "video"
 
     is_movies = pipeline_source_mode == "movies"
-    crop_mode_raw = str(cfg.get("crop_mode") or "blur")
+    crop_mode_raw = _normalize_crop_mode(cfg.get("crop_mode"))
     if is_movies and crop_mode_raw == "split":
         crop_mode_raw = "blur"
 
