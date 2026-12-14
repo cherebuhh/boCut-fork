@@ -49,6 +49,15 @@ class LiveStreamRolloverTest(unittest.TestCase):
             session = self.db.update_live_session(session["id"], ended_at=_iso(ended))
         return session
 
+    def _offline_meta(self) -> dict:
+        return {
+            "is_live": False,
+            "channel": "kinaroff",
+            "channel_url": "https://www.twitch.tv/kinaroff",
+            "title": "",
+            "stream_started_at": "",
+        }
+
     def test_same_stream_is_not_new(self) -> None:
         old_start = self.now - timedelta(hours=5)
         session = self._session(old_start)
@@ -120,6 +129,52 @@ class LiveStreamRolloverTest(unittest.TestCase):
         with mock.patch.object(live, "resolve_live", return_value=self._meta(old_start)):
             with self.assertRaises(ValueError):
                 live.create_session(self.db, "https://www.twitch.tv/kinaroff")
+
+    def test_offline_channel_is_saved_and_waits_for_stream(self) -> None:
+        with mock.patch.object(live, "resolve_live", return_value=self._offline_meta()):
+            session = live.create_session(
+                self.db, "https://www.twitch.tv/kinaroff", clip_len=45, pre_roll=5
+            )
+
+        self.assertEqual(session["status"], "waiting")
+        self.assertEqual(session["stream_started_at"], "")
+        self.assertEqual(session["clip_len"], 45)
+        self.assertIsNone(live.active_session(self.db))
+        with self.assertRaises(ValueError):
+            live.add_mark(self.db)
+
+        # Повторное добавление того же офлайн-канала не плодит дубли.
+        with mock.patch.object(live, "resolve_live", return_value=self._offline_meta()):
+            with self.assertRaises(ValueError):
+                live.create_session(self.db, "https://www.twitch.tv/kinaroff")
+
+    def test_poller_activates_waiting_channel_when_stream_starts(self) -> None:
+        with mock.patch.object(live, "resolve_live", return_value=self._offline_meta()):
+            waiting = live.create_session(self.db, "https://www.twitch.tv/kinaroff")
+
+        poller = live.LiveSessionPoller(self.db, self.jobs)
+        with mock.patch.object(live, "resolve_live", return_value=self._meta(self.now)):
+            poller.check_once()
+
+        active = self.db.get_live_session(waiting["id"])
+        self.assertEqual(active["status"], "live")
+        self.assertEqual(live._parse_iso(active["stream_started_at"]), self.now)
+        self.assertEqual(live.active_session(self.db)["id"], waiting["id"])
+
+        with mock.patch.object(live, "_now", return_value=self.now + timedelta(seconds=30)):
+            mark = live.add_mark(self.db)["mark"]
+        self.assertEqual(mark["session_id"], waiting["id"])
+        self.assertLess(float(mark["offset_sec"]), 120.0)
+
+    def test_create_session_activates_existing_waiting_entry(self) -> None:
+        with mock.patch.object(live, "resolve_live", return_value=self._offline_meta()):
+            waiting = live.create_session(self.db, "https://www.twitch.tv/kinaroff")
+        with mock.patch.object(live, "resolve_live", return_value=self._meta(self.now)):
+            created = live.create_session(self.db, "https://www.twitch.tv/kinaroff")
+
+        self.assertEqual(created["id"], waiting["id"])
+        self.assertEqual(created["status"], "live")
+        self.assertEqual(self.db.get_live_session(waiting["id"])["status"], "live")
 
 
 if __name__ == "__main__":

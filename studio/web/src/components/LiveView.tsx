@@ -18,6 +18,10 @@ interface Props {
 }
 
 const STATUS: Record<string, { label: string; className: string }> = {
+  waiting: {
+    label: "ждём эфир",
+    className: "text-[#FCD34D] border-[#FCD34D]/30 bg-[#FCD34D]/10",
+  },
   live: {
     label: "в эфире",
     className: "text-[#6EE7B7] border-[#6EE7B7]/30 bg-[#6EE7B7]/10",
@@ -194,8 +198,13 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
         config: currentConfig,
       });
       setUrl("");
+      setNotice(
+        res.session?.status === "waiting"
+          ? "Канал сохранён в отслеживаемых — метки станут доступны, когда он выйдет в эфир"
+          : "Слежение запущено — ставь метки хоткеем"
+      );
       return res;
-    }, "Слежение запущено — ставь метки хоткеем");
+    });
   };
 
   const handleMark = (session: LiveSession) => {
@@ -262,8 +271,9 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
               Live-нарезка Twitch
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              Вставь ссылку на идущий эфир, ставь метки хоткеем. После конца стрима
-              приложение само скачает VOD и нарежет отмеченные моменты.
+              Вставь ссылку на канал Twitch — можно заранее, даже если эфир ещё не
+              начался. Метки ставятся во время эфира; после конца стрима приложение
+              само скачает VOD и нарежет отмеченные моменты.
             </p>
           </div>
           <div className="text-[11px] text-slate-500 tabular-nums">
@@ -390,7 +400,7 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             <div className="md:col-span-2">
               <label className="block text-[11px] text-slate-400 mb-1">
-                Ссылка на идущий стрим Twitch
+                Ссылка на канал Twitch (эфир может быть офлайн)
               </label>
               <input
                 type="text"
@@ -444,8 +454,8 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
               Начать слежение
             </button>
             <span className="text-[11px] text-slate-500">
-              Клип: {clipLen} сек, из них {preRoll} сек до нажатия. Потом всё
-              автоматически.
+              Клип: {clipLen} сек, из них {preRoll} сек до нажатия. Офлайн-канал
+              сохранится и начнёт слежение, когда выйдет в эфир.
             </span>
           </div>
         </form>
@@ -501,6 +511,12 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
                         </span>
                         <span>меток: {marks.length}</span>
                       </div>
+                      {session.status === "waiting" && (
+                        <div className="text-[11px] text-[#FCD34D]/80 mt-1">
+                          Канал сохранён. Метки и нарезка станут доступны, когда
+                          начнётся эфир.
+                        </div>
+                      )}
                       {session.error_text && (
                         <div className="text-[11px] text-[#E57373] mt-1">
                           {session.error_text}

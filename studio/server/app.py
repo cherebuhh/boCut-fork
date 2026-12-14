@@ -2081,6 +2081,11 @@ def create_app(
                 status_code=409,
                 detail="Эфир ещё идёт — нарезка запустится автоматически после его конца",
             )
+        if session.get("status") == "waiting":
+            raise HTTPException(
+                status_code=409,
+                detail="Эфир ещё не начался — нарезка станет доступна, когда канал выйдет в эфир",
+            )
         try:
             project = live.finalize_session(studio_db, manager, session)
         except Exception as exc:

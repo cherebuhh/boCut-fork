@@ -302,34 +302,50 @@ def create_session(
     config: dict | None = None,
 ) -> dict:
     meta = resolve_live(url)
-    if not meta.get("is_live"):
-        raise ValueError("Канал сейчас не в эфире — live-метки ставить некуда")
-    started = meta.get("stream_started_at") or _iso(_now())
+    channel = str(meta.get("channel") or "").strip()
+    is_live = bool(meta.get("is_live"))
+    started = meta.get("stream_started_at") or (_iso(_now()) if is_live else "")
+
     for existing in db.list_live_sessions():
-        if (
-            existing.get("status") == "live"
-            and str(existing.get("channel") or "") == meta["channel"]
-        ):
-            if _is_new_stream(existing, meta):
-                # Сессия осталась от предыдущего эфира: переводим её в «ending»,
-                # чтобы поллер дождался VOD, и заводим новую с чистым отсчётом.
-                db.update_live_session(
-                    existing["id"], status="ending", ended_at=_iso(_now())
+        if str(existing.get("channel") or "") != channel:
+            continue
+        if is_live:
+            if existing.get("status") == "live":
+                if _is_new_stream(existing, meta):
+                    # Сессия осталась от предыдущего эфира: переводим её в «ending»,
+                    # чтобы поллер дождался VOD, и заводим новую с чистым отсчётом.
+                    db.update_live_session(
+                        existing["id"], status="ending", ended_at=_iso(_now())
+                    )
+                    continue
+                raise ValueError(
+                    f"За каналом {channel} уже идёт слежение — "
+                    "ставь метки или удали старую сессию"
                 )
-                continue
-            raise ValueError(
-                f"За каналом {meta['channel']} уже идёт слежение — "
-                "ставь метки или удали старую сессию"
-            )
+            if existing.get("status") == "waiting":
+                # Канал был добавлен заранее и только что вышел в эфир.
+                return db.update_live_session(
+                    existing["id"],
+                    status="live",
+                    url=meta.get("channel_url") or existing.get("url") or "",
+                    title=meta.get("title") or existing.get("title") or channel,
+                    stream_started_at=started,
+                    error_text="",
+                ) or existing
+        elif existing.get("status") in ("live", "waiting"):
+            label = "уже идёт слежение" if existing.get("status") == "live" else "уже ждём эфир"
+            raise ValueError(f"За каналом {channel} {label} — удали старую сессию")
+
     return db.create_live_session(
         url=meta["channel_url"],
-        channel=meta["channel"],
-        title=meta.get("title") or meta["channel"],
+        channel=channel,
+        title=meta.get("title") or channel,
         stream_started_at=started,
         platform="twitch",
         clip_len=clip_len,
         pre_roll=pre_roll,
         config=config or {},
+        status="live" if is_live else "waiting",
     )
 
 
@@ -351,6 +367,8 @@ def add_mark(
         session = active_session(db)
     if not session:
         raise ValueError("Нет активной live-сессии — сначала вставь ссылку на стрим")
+    if session.get("status") == "waiting":
+        raise ValueError("Канал ещё не в эфире — метки станут доступны, когда начнётся стрим")
     if session.get("status") != "live":
         raise ValueError("Эфир уже закончился — метки больше не ставятся")
 
@@ -604,12 +622,32 @@ class LiveSessionPoller:
     def check_once(self) -> None:
         sessions = [
             s for s in self.db.list_live_sessions()
-            if s.get("status") in ("live", "ending")
+            if s.get("status") in ("live", "ending", "waiting")
         ]
         for session in sessions:
             if self._stop.is_set():
                 return
             status = session.get("status")
+            if status == "waiting":
+                try:
+                    meta = resolve_live(session["url"])
+                except Exception as exc:
+                    log.warning("Проверка эфира %s: %s", session.get("channel"), exc)
+                    continue
+                if meta.get("is_live"):
+                    self.db.update_live_session(
+                        session["id"],
+                        status="live",
+                        url=meta.get("channel_url") or session.get("url") or "",
+                        title=meta.get("title") or session.get("title") or "",
+                        stream_started_at=meta.get("stream_started_at") or _iso(_now()),
+                        error_text="",
+                    )
+                    log.info(
+                        "Канал %s вышел в эфир — сессия %s активирована",
+                        session.get("channel"), session.get("id"),
+                    )
+                continue
             if status == "live":
                 try:
                     meta = resolve_live(session["url"])
@@ -709,6 +747,21 @@ def refresh_session(db: StudioDB, jobs: JobManager, session_id: str) -> dict | N
                 updates["stream_started_at"] = meta["stream_started_at"]
             if updates:
                 session = db.update_live_session(session_id, **updates)
+    elif status == "waiting":
+        try:
+            meta = resolve_live(session["url"])
+        except Exception as exc:
+            log.warning("Проверка эфира %s: %s", session.get("channel"), exc)
+            meta = None
+        if meta and meta.get("is_live"):
+            session = db.update_live_session(
+                session_id,
+                status="live",
+                url=meta.get("channel_url") or session.get("url") or "",
+                title=meta.get("title") or session.get("title") or "",
+                stream_started_at=meta.get("stream_started_at") or _iso(_now()),
+                error_text="",
+            )
     elif status == "ending":
         try:
             meta = resolve_live(session["url"])
