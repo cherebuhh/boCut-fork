@@ -27,6 +27,7 @@ from core.transcriber import KARAOKE_ACCENTS, SUBTITLE_FONTS
 from studio.server import auth as server_auth
 from studio.server import live, scheduler, streamers
 from studio.server.config_bridge import (
+    RERENDER_STYLE_KEYS,
     default_studio_config,
     get_masked_settings,
     save_settings_payload,
@@ -614,13 +615,36 @@ def create_app(
         cfg.update(patch)
         studio_db.update_project(project_id, config=cfg)
 
+    def _remember_rerender_overrides(project_id: str, overrides: dict | None) -> None:
+        """Запоминает выбранное в мастере оформление в конфиге проекта.
+
+        Перерендер всех клипов — это явная смена стиля, поэтому выбранные
+        компоновка/баннер/субтитры должны сохраниться и для следующих запусков,
+        а не жить только в памяти одного запроса.
+        """
+        if not overrides:
+            return
+        patch = {
+            k: overrides[k]
+            for k in RERENDER_STYLE_KEYS
+            if k in overrides and overrides[k] is not None
+        }
+        if not patch:
+            return
+        proj = studio_db.get_project(project_id)
+        if not proj:
+            return
+        cfg = dict(proj.get("config") or {})
+        cfg.update(patch)
+        studio_db.update_project(project_id, config=cfg)
+
     @app.post("/api/projects/{project_id}/rerender-all")
     def rerender_all_clips(project_id: str, req: BatchRerenderReq | None = Body(default=None)) -> dict:
         if not studio_db.get_project(project_id):
             raise HTTPException(status_code=404, detail="Проект не найден")
         clip_ids = req.clip_ids if req is not None else None
         overrides = req.overrides if req is not None else {}
-        _remember_webcam_override(project_id, overrides)
+        _remember_rerender_overrides(project_id, overrides)
         try:
             batch = manager.start_batch_rerender(
                 project_id,

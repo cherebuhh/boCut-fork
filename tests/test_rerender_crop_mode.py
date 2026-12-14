@@ -134,6 +134,42 @@ class TestRerenderOverridesSplit(unittest.TestCase):
         self.assertEqual(captured["crop_mode"], "split")
         self.assertIsNotNone(captured["split"])
         self.assertEqual(mp4.read_bytes(), b"NEW" * 100)
+        # Старый клиповый override blur больше не должен перебивать проект.
+        cur = self.db.get_clip(clip["id"])
+        self.assertNotIn("crop_mode", (cur.get("overrides") or {}))
+
+    def test_rerender_all_persists_style_to_project_config(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from studio.server import app as studio_app
+
+        proj_dir = paths.allocate_project_dir("SplitPersist")
+        proj = self.db.create_project(
+            "SplitPersist",
+            "https://www.twitch.tv/videos/123",
+            "stream_vod",
+            {"crop_mode": "blur", "webcam_locked": True},
+            output_dir=str(proj_dir),
+        )
+        app = studio_app.create_app(db=self.db, job_manager=self.mgr, api_token="tok")
+        client = TestClient(app)
+        with mock.patch.object(self.mgr, "start_batch_rerender", return_value={"status": "queued"}):
+            resp = client.post(
+                f"/api/projects/{proj['id']}/rerender-all",
+                headers={"X-API-Token": "tok"},
+                json={
+                    "overrides": {
+                        "crop_mode": "split",
+                        "webcam_locked": True,
+                        "webcam_region": [0.7, 0.0, 0.25, 0.3],
+                    }
+                },
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        cur = self.db.get_project(proj["id"])
+        self.assertEqual(cur["config"]["crop_mode"], "split")
+        self.assertTrue(cur["config"]["webcam_locked"])
+        self.assertEqual(cur["config"]["webcam_region"], [0.7, 0.0, 0.25, 0.3])
 
 
 if __name__ == "__main__":

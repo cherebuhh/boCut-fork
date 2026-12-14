@@ -19,7 +19,7 @@ from core import ai, banner_timing, downloader, paths, processor, publisher, ret
 from core.downloader import DownloadCancelled
 from core.pipeline import JobConfig, run_job
 from core.processor import CancelledError, Renderer, SplitSettings, render_clips, split_heights
-from studio.server.config_bridge import build_job_config, merge_studio_config
+from studio.server.config_bridge import RERENDER_STYLE_KEYS, build_job_config, merge_studio_config
 from studio.server.db import StudioDB
 from utils.system_check import PROJECT_ROOT, check_system, run_hidden
 
@@ -1809,19 +1809,13 @@ class JobManager:
         # перебивать свежий выбор пользователя.
         merged_ov.pop("webcam_region", None)
         merged_ov.pop("webcam_locked", None)
-        if config_overrides:
-            for k in (
-                "crop_mode", "split", "webcam_region", "cam_top", "cam_pct", "separator", "sep_color",
-                "banner", "banner_file", "banner_mode", "banner_y", "banner_scale",
-                "banner_key_mode", "banner_bg_mode", "banner_key_similarity", "banner_key_blend",
-                "banner_pause_video", "banner_duck",
-                "subs_enabled", "sub_style", "sub_accent", "sub_caps", "sub_font", "sub_size", "sub_margin_v",
-                "retention_preset", "hook_enabled", "hook_text", "hook_size", "hook_color", "hook_y",
-                "movie_part_badge", "part_badge_enabled", "part_badge_y", "part_badge_x_align",
-                "part_badge_x", "part_badge_prefix", "part_start_number",
-            ):
-                if k in config_overrides:
-                    merged_ov.pop(k, None)
+        style_override_keys = {
+            k
+            for k in RERENDER_STYLE_KEYS
+            if config_overrides and k in config_overrides
+        }
+        for k in style_override_keys:
+            merged_ov.pop(k, None)
 
         job_cfg = build_job_config(
             str(src_media),
@@ -1990,13 +1984,20 @@ class JobManager:
                 measured_loudness_list=[cached_loudness] if cached_loudness is not None else None,
                 on_measured_loudness=_on_loud,
             )
-            if newly_computed:
-                clip_ov.update(newly_computed)
-                self.db.update_clip(clip["id"], overrides=clip_ov)
             if not rendered or not rendered[0].is_file() or rendered[0].stat().st_size <= 0:
                 raise RuntimeError("FFmpeg вернул пустой файл при перерендере")
             shutil.move(str(rendered[0]), str(tmp_target))
             os.replace(tmp_target, target)
+            # После успешного перерендера чистим у клипа устаревшие ключи
+            # оформления и вебки: теперь он наследует конфиг проекта.
+            clean_ov = dict(clip.get("overrides") or {})
+            for k in style_override_keys:
+                clean_ov.pop(k, None)
+            clean_ov.pop("webcam_region", None)
+            clean_ov.pop("webcam_locked", None)
+            clean_ov.update(newly_computed)
+            if clean_ov != (clip.get("overrides") or {}):
+                self.db.update_clip(clip["id"], overrides=clean_ov)
         except BaseException:
             tmp_target.unlink(missing_ok=True)
             raise

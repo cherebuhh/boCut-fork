@@ -70,6 +70,21 @@ def default_studio_config() -> dict:
     }
 
 
+# Ключи оформления, которые перерендер может менять у проекта целиком.
+# Их же вычищаем из per-clip overrides после успешного перерендера, чтобы
+# клипы наследовали новое оформление проекта, а не старый blur/баннер.
+RERENDER_STYLE_KEYS: tuple[str, ...] = (
+    "crop_mode", "split", "webcam_region", "cam_top", "cam_pct", "separator", "sep_color",
+    "banner", "banner_file", "banner_mode", "banner_y", "banner_scale",
+    "banner_key_mode", "banner_bg_mode", "banner_key_similarity", "banner_key_blend",
+    "banner_pause_video", "banner_duck",
+    "subs_enabled", "sub_style", "sub_accent", "sub_caps", "sub_font", "sub_size", "sub_margin_v",
+    "retention_preset", "hook_enabled", "hook_text", "hook_size", "hook_color", "hook_y",
+    "movie_part_badge", "part_badge_enabled", "part_badge_y", "part_badge_x_align",
+    "part_badge_x", "part_badge_prefix", "part_start_number",
+)
+
+
 def merge_studio_config(base: dict | None, overrides: dict | None = None) -> dict:
     cfg = default_studio_config()
     if base:
