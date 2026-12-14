@@ -52,6 +52,31 @@ _SPECIAL_KEYS = {
 
 DEFAULT_HOTKEY = "ctrl+alt+b"
 
+_MOD_ALIASES = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "option": "alt",
+    "shift": "shift",
+    "win": "win",
+    "windows": "win",
+    "super": "win",
+    "meta": "win",
+}
+_KEY_ALIASES = {
+    "return": "enter",
+    "escape": "esc",
+    "ins": "insert",
+    "del": "delete",
+    "arrowup": "up",
+    "arrowdown": "down",
+    "arrowleft": "left",
+    "arrowright": "right",
+    "pgup": "pageup",
+    "pgdn": "pagedown",
+}
+_MOD_ORDER = ("ctrl", "alt", "shift", "win")
+
 
 class HotkeyError(ValueError):
     """Не удалось разобрать или зарегистрировать сочетание клавиш."""
@@ -87,13 +112,53 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
 
     if key_part in _SPECIAL_KEYS:
         vk = _SPECIAL_KEYS[key_part]
-    elif len(key_part) == 1 and key_part.isalnum():
+    elif len(key_part) == 1 and key_part.isascii() and key_part.isalnum():
         vk = ord(key_part.upper())
     elif key_part.startswith("f") and key_part[1:].isdigit() and 1 <= int(key_part[1:]) <= 24:
         vk = 0x70 + int(key_part[1:]) - 1
     else:
         raise HotkeyError(f"Неизвестная клавиша '{key_part}' (пример: ctrl+alt+m или f8)")
     return mods | MOD_NOREPEAT, vk
+
+
+def normalize_hotkey(spec: str) -> str:
+    """Приводит сочетание к каноничному виду 'ctrl+alt+b'.
+
+    Заодно проверяет, что клавиша известна, и не даёт назначить глобальный
+    хоткей из одной буквы/цифры: такой перехват ломал бы обычный ввод.
+    """
+    raw = (spec or "").strip().lower().replace(" ", "+")
+    parts = [p for p in raw.split("+") if p]
+    if not parts:
+        raise HotkeyError("Пустое сочетание клавиш")
+
+    mods: list[str] = []
+    key = ""
+    for part in parts:
+        mod = _MOD_ALIASES.get(part)
+        if mod:
+            if mod not in mods:
+                mods.append(mod)
+            continue
+        part = _KEY_ALIASES.get(part, part)
+        if key:
+            raise HotkeyError(f"В сочетании больше одной клавиши: {spec}")
+        key = part
+
+    if not key:
+        raise HotkeyError(f"В сочетании нет клавиши: {spec}")
+
+    is_fkey = key.startswith("f") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24
+    if not mods and not is_fkey:
+        raise HotkeyError(
+            "Добавьте Ctrl, Alt, Shift или Win — иначе хоткей будет "
+            "перехватывать обычные клавиши"
+        )
+
+    ordered = [m for m in _MOD_ORDER if m in mods]
+    result = "+".join(ordered + [key])
+    parse_hotkey(result)
+    return result
 
 
 class GlobalHotkey:
@@ -134,6 +199,37 @@ class GlobalHotkey:
             except Exception:
                 pass
         self.registered = False
+
+    def reconfigure(self, spec: str) -> str:
+        """Перерегистрирует хоткей без перезапуска приложения.
+
+        Если новая комбинация занята другой программой, возвращает прежнюю,
+        чтобы пользователь не остался без метки, и бросает HotkeyError.
+        """
+        new_spec = normalize_hotkey(spec)
+        old_spec = self.spec
+
+        self.stop()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        self._thread = None
+        self._thread_id = None
+        self.spec = new_spec
+        self.error = ""
+        self.registered = False
+        self.start()
+        if self.registered:
+            return self.spec
+
+        failure = self.error or f"Не удалось назначить {new_spec}"
+        self.spec = old_spec
+        self.error = ""
+        self.registered = False
+        self._thread = None
+        self._thread_id = None
+        self.start()
+        raise HotkeyError(failure)
 
     def _run(self) -> None:
         user32 = ctypes.WinDLL("user32", use_last_error=True)

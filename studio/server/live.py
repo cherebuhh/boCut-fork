@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from core import downloader, paths, runtime, splitter
 from studio.server.config_bridge import default_studio_config
 from studio.server.db import StudioDB
-from studio.server.hotkeys import DEFAULT_HOTKEY, GlobalHotkey
+from studio.server.hotkeys import DEFAULT_HOTKEY, GlobalHotkey, HotkeyError, normalize_hotkey
 from studio.server.jobs import JobManager
 
 log = logging.getLogger("studio.live")
@@ -34,7 +34,11 @@ _ENDED_VOD_WAIT = timedelta(hours=6)
 
 
 def hotkey_spec() -> str:
-    return (os.environ.get("BOCUT_LIVE_HOTKEY") or DEFAULT_HOTKEY).strip() or DEFAULT_HOTKEY
+    raw = (os.environ.get("BOCUT_LIVE_HOTKEY") or DEFAULT_HOTKEY).strip() or DEFAULT_HOTKEY
+    try:
+        return normalize_hotkey(raw)
+    except HotkeyError:
+        return DEFAULT_HOTKEY
 
 
 def _now() -> datetime:

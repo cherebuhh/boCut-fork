@@ -539,6 +539,11 @@ export const api = {
     ),
 
   liveState: () => req<LiveState>("/api/live"),
+  setLiveHotkey: (spec: string) =>
+    req<LiveState>("/api/live/hotkey", {
+      method: "POST",
+      body: JSON.stringify({ spec }),
+    }),
   createLiveSession: (payload: {
     url: string;
     clip_len?: number;

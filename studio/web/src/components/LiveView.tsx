@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Clock,
+  Keyboard,
   Loader2,
   Plus,
   Radio,
@@ -63,6 +64,64 @@ function fmtWall(iso: string): string {
   });
 }
 
+const KEY_NAMES: Record<string, string> = {
+  " ": "space",
+  Spacebar: "space",
+  Escape: "esc",
+  Esc: "esc",
+  Enter: "enter",
+  Tab: "tab",
+  Backspace: "backspace",
+  Insert: "insert",
+  Delete: "delete",
+  Home: "home",
+  End: "end",
+  PageUp: "pageup",
+  PageDown: "pagedown",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+  ArrowUp: "up",
+  ArrowDown: "down",
+};
+
+/** Собирает 'ctrl+alt+b' из нажатия в поле ввода хоткея. */
+function specFromKeyEvent(event: React.KeyboardEvent<HTMLInputElement>): string {
+  const mods: string[] = [];
+  if (event.ctrlKey) mods.push("ctrl");
+  if (event.altKey) mods.push("alt");
+  if (event.shiftKey) mods.push("shift");
+  if (event.metaKey) mods.push("win");
+
+  const code = event.code || "";
+  let key = "";
+  if (/^Key[A-Z]$/.test(code)) {
+    key = code.slice(3).toLowerCase();
+  } else if (/^Digit[0-9]$/.test(code)) {
+    key = code.slice(5);
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    key = code.toLowerCase();
+  } else if (/^Numpad[0-9]$/.test(code)) {
+    key = code.slice(6);
+  } else {
+    const raw = event.key;
+    if (KEY_NAMES[raw]) key = KEY_NAMES[raw];
+    else if (raw.length === 1 && /[a-z0-9]/i.test(raw)) key = raw.toLowerCase();
+  }
+  if (!key) return "";
+  return [...mods, key].join("+");
+}
+
+function hotkeyProblem(spec: string): string {
+  const parts = spec.split("+").filter(Boolean);
+  const key = parts[parts.length - 1] || "";
+  const hasMod = parts.length > 1;
+  const isFKey = /^f([1-9]|1[0-9]|2[0-4])$/.test(key);
+  if (!hasMod && !isFKey) {
+    return "Добавьте Ctrl, Alt, Shift или Win — иначе хоткей будет перехватывать обычные клавиши";
+  }
+  return "";
+}
+
 export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) => {
   const [state, setState] = useState<LiveState | null>(null);
   const [url, setUrl] = useState("");
@@ -71,6 +130,9 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [hotkeyEditing, setHotkeyEditing] = useState(false);
+  const [hotkeyDraft, setHotkeyDraft] = useState("");
+  const [hotkeyError, setHotkeyError] = useState("");
   const aliveRef = useRef(true);
 
   const sessions = state?.sessions || [];
@@ -143,6 +205,53 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
     );
   };
 
+  const startHotkeyEdit = () => {
+    setHotkeyError("");
+    setHotkeyDraft("");
+    setHotkeyEditing(true);
+  };
+
+  const cancelHotkeyEdit = () => {
+    setHotkeyError("");
+    setHotkeyDraft("");
+    setHotkeyEditing(false);
+  };
+
+  const handleHotkeyKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (
+      event.key === "Escape" &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !event.metaKey
+    ) {
+      event.preventDefault();
+      cancelHotkeyEdit();
+      return;
+    }
+    const spec = specFromKeyEvent(event);
+    if (!spec) return; // нажата только модифицирующая клавиша — ждём дальше
+    event.preventDefault();
+    setHotkeyDraft(spec);
+    setHotkeyError(hotkeyProblem(spec));
+  };
+
+  const saveHotkey = () => {
+    const spec = hotkeyDraft.trim();
+    const problem = hotkeyProblem(spec);
+    if (!spec || problem) {
+      setHotkeyError(problem || "Сначала нажми сочетание клавиш");
+      return;
+    }
+    void run(async () => {
+      const res = await api.setLiveHotkey(spec);
+      setHotkeyEditing(false);
+      setHotkeyDraft("");
+      setHotkeyError("");
+      return res;
+    }, `Хоткей сохранён: ${spec.toUpperCase()}`);
+  };
+
   return (
     <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-[#09090B]">
       <div className="max-w-5xl mx-auto space-y-5">
@@ -182,32 +291,89 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
               </span>
               <div>
                 <div className="text-xs font-semibold text-slate-200">
-                  Метка момента:{" "}
-                  <span className="px-1.5 py-0.5 rounded bg-[#18181B] border border-white/[0.12] text-[#F4F4F5]">
-                    {(hotkey?.spec || "ctrl+alt+b").toUpperCase()}
-                  </span>
+                  {hotkeyEditing ? "Новый хоткей: " : "Метка момента: "}
+                  {!hotkeyEditing && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#18181B] border border-white/[0.12] text-[#F4F4F5]">
+                      {(hotkey?.spec || "ctrl+alt+b").toUpperCase()}
+                    </span>
+                  )}
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
-                  Работает, даже когда окно свёрнуто или в фокусе игра/OBS.
+                  {hotkeyEditing
+                    ? "Нажми новое сочетание в поле и сохрани — заработает сразу, без перезапуска."
+                    : "Работает, даже когда окно свёрнуто или в фокусе игра/OBS."}
                 </div>
-                <div className="text-[11px] text-slate-600 mt-0.5">
-                  Сменить: BOCUT_LIVE_HOTKEY в .env, затем перезапустить приложение.
-                </div>
+                {!hotkeyEditing && (
+                  <div className="text-[11px] text-slate-600 mt-0.5">
+                    Комбинация сохраняется в .env и не сбрасывается при обновлении.
+                  </div>
+                )}
               </div>
             </div>
-            {hotkey && (
-              <span
-                className={`text-[11px] px-2 py-1 rounded-lg border ${
-                  hotkey.registered
-                    ? "text-[#6EE7B7] border-[#6EE7B7]/30 bg-[#6EE7B7]/10"
-                    : "text-[#E57373] border-[#E57373]/30 bg-[#E57373]/10"
-                }`}
-              >
-                {hotkey.registered ? "хоткей активен" : "хоткей не занят"}
-              </span>
-            )}
+            <div className="flex items-center gap-2">
+              {hotkey && (
+                <span
+                  className={`text-[11px] px-2 py-1 rounded-lg border ${
+                    hotkey.registered
+                      ? "text-[#6EE7B7] border-[#6EE7B7]/30 bg-[#6EE7B7]/10"
+                      : "text-[#E57373] border-[#E57373]/30 bg-[#E57373]/10"
+                  }`}
+                >
+                  {hotkey.registered ? "хоткей активен" : "хоткей не занят"}
+                </span>
+              )}
+              {!hotkeyEditing && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={startHotkeyEdit}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#18181B] hover:bg-[#222226] border border-white/[0.08] text-[11px] text-slate-200 inline-flex items-center gap-1 transition disabled:opacity-40"
+                >
+                  <Keyboard className="w-3 h-3" />
+                  Сменить
+                </button>
+              )}
+            </div>
           </div>
-          {hotkey && !hotkey.registered && hotkey.error && (
+
+          {hotkeyEditing && (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <input
+                autoFocus
+                readOnly
+                value={hotkeyDraft ? hotkeyDraft.toUpperCase() : ""}
+                onKeyDown={handleHotkeyKeyDown}
+                placeholder="Нажми сочетание, например Ctrl+Alt+M"
+                className="flex-1 min-w-[260px] px-3 py-2 rounded-xl bg-[#09090B] border border-white/[0.12] text-xs text-white placeholder:text-slate-600 focus:outline-none focus:border-[#FAFAFA]/40 cursor-pointer"
+              />
+              <button
+                type="button"
+                disabled={busy || !hotkeyDraft || !!hotkeyProblem(hotkeyDraft)}
+                onClick={saveHotkey}
+                className="px-3 py-2 rounded-xl bg-[#FAFAFA] hover:bg-[#E4E4E7] text-[#09090B] disabled:opacity-45 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+              >
+                {busy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Keyboard className="w-3.5 h-3.5" />
+                )}
+                Сохранить
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={cancelHotkeyEdit}
+                className="px-3 py-2 rounded-xl bg-[#18181B] hover:bg-[#222226] border border-white/[0.08] text-xs text-slate-300 transition disabled:opacity-40"
+              >
+                Отмена
+              </button>
+            </div>
+          )}
+
+          {hotkeyEditing && hotkeyError && (
+            <div className="mt-2 text-[11px] text-[#E57373]">{hotkeyError}</div>
+          )}
+          {!hotkeyEditing && hotkey && !hotkey.registered && hotkey.error && (
             <div className="mt-2 text-[11px] text-[#E57373]">{hotkey.error}</div>
           )}
         </div>

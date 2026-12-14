@@ -33,8 +33,10 @@ from studio.server.config_bridge import (
     save_settings_payload,
 )
 from studio.server.db import StudioDB
+from studio.server.hotkeys import HotkeyError, normalize_hotkey
 from studio.server.jobs import JobManager, sanitize_diagnostic_text
 from studio.server.tg_export import TgExporter
+from utils.env_file import update_env_file
 from utils.system_check import PROJECT_ROOT, SystemCheckError, check_system, run_hidden
 
 log = logging.getLogger("studio.app")
@@ -182,6 +184,10 @@ class LiveSessionCreateReq(BaseModel):
 class LiveMarkCreateReq(BaseModel):
     session_id: str | None = None
     note: str = ""
+
+
+class LiveHotkeyReq(BaseModel):
+    spec: str
 
 
 class PrioritizeReq(BaseModel):
@@ -1982,7 +1988,7 @@ def create_app(
         return {
             "sessions": sessions,
             "hotkey": {
-                "spec": live.hotkey_spec(),
+                "spec": live_hotkey.spec,
                 "registered": live_hotkey.registered,
                 "error": live_hotkey.error,
             },
@@ -1991,6 +1997,45 @@ def create_app(
     @app.get("/api/live")
     def live_state() -> dict:
         return _live_payload()
+
+    @app.post("/api/live/hotkey")
+    def set_live_hotkey(req: LiveHotkeyReq) -> dict:
+        try:
+            spec = normalize_hotkey(req.spec)
+        except HotkeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        old_spec = live_hotkey.spec
+        try:
+            update_env_file({"BOCUT_LIVE_HOTKEY": spec})
+        except Exception as exc:
+            log.warning("Не удалось сохранить BOCUT_LIVE_HOTKEY в .env: %s", exc)
+            raise HTTPException(
+                status_code=500,
+                detail="Не удалось сохранить хоткей в .env — комбинация не изменена",
+            )
+
+        try:
+            live_hotkey.reconfigure(spec)
+        except HotkeyError as exc:
+            try:
+                update_env_file({"BOCUT_LIVE_HOTKEY": old_spec})
+            except Exception:
+                log.warning("Не удалось вернуть прежний BOCUT_LIVE_HOTKEY в .env", exc_info=True)
+            raise HTTPException(status_code=409, detail=str(exc))
+        except Exception as exc:
+            log.exception("Не удалось перерегистрировать live-хоткей")
+            try:
+                update_env_file({"BOCUT_LIVE_HOTKEY": old_spec})
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=500, detail=f"Не удалось сменить хоткей: {exc}"
+            )
+
+        payload = _live_payload()
+        payload["notice"] = f"Хоткей изменён на {spec.upper()}"
+        return payload
 
     @app.post("/api/live/sessions")
     def create_live_session(req: LiveSessionCreateReq) -> dict:
