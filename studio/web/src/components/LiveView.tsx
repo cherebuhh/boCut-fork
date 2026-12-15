@@ -130,7 +130,6 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
   const [state, setState] = useState<LiveState | null>(null);
   const [url, setUrl] = useState("");
   const [clipLen, setClipLen] = useState(60);
-  const [preRoll, setPreRoll] = useState(10);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -194,7 +193,6 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
       const res = await api.createLiveSession({
         url: clean,
         clip_len: clipLen,
-        pre_roll: preRoll,
         config: currentConfig,
       });
       setUrl("");
@@ -398,7 +396,7 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
             Новый эфир
           </div>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-            <div className="md:col-span-2">
+            <div className="md:col-span-3">
               <label className="block text-[11px] text-slate-400 mb-1">
                 Ссылка на канал Twitch (эфир может быть офлайн)
               </label>
@@ -413,7 +411,7 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">
-                Длина клипа, сек
+                Длина клипа, сек до метки
               </label>
               <input
                 type="number"
@@ -422,20 +420,6 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
                 step={5}
                 value={clipLen}
                 onChange={(e) => setClipLen(Number(e.target.value) || 60)}
-                className="w-full px-3 py-2 rounded-xl bg-[#09090B] border border-white/[0.07] text-xs text-white focus:outline-none focus:border-white/[0.16]"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">
-                Секунд до нажатия
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={120}
-                step={5}
-                value={preRoll}
-                onChange={(e) => setPreRoll(Number(e.target.value) || 0)}
                 className="w-full px-3 py-2 rounded-xl bg-[#09090B] border border-white/[0.07] text-xs text-white focus:outline-none focus:border-white/[0.16]"
               />
             </div>
@@ -454,8 +438,9 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
               Начать слежение
             </button>
             <span className="text-[11px] text-slate-500">
-              Клип: {clipLen} сек, из них {preRoll} сек до нажатия. Офлайн-канал
-              сохранится и начнёт слежение, когда выйдет в эфир.
+              Клип: {clipLen} сек до нажатия хоткея (момент нажатия — конец
+              клипа). Офлайн-канал сохранится и начнёт слежение, когда выйдет в
+              эфир.
             </span>
           </div>
         </form>
@@ -504,10 +489,7 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
                           начало: {fmtWall(session.stream_started_at) || "—"}
                         </span>
                         <span>
-                          клип {Math.round(session.clip_len)} сек
-                          {session.pre_roll > 0
-                            ? ` (−${Math.round(session.pre_roll)} сек)`
-                            : ""}
+                          клип {Math.round(session.clip_len)} сек до метки
                         </span>
                         <span>меток: {marks.length}</span>
                       </div>
@@ -581,34 +563,42 @@ export const LiveView: React.FC<Props> = ({ onProjectQueued, currentConfig }) =>
 
                   {marks.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
-                      {marks.map((mark) => (
-                        <span
-                          key={mark.id}
-                          className="group inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#09090B] border border-white/[0.08] text-[11px] text-slate-300 tabular-nums"
-                          title={fmtWall(mark.marked_at)}
-                        >
-                          <Scissors className="w-3 h-3 text-slate-500" />
-                          {fmtOffset(mark.offset_sec)}
-                          {mark.status === "queued" && (
-                            <span className="text-[9px] text-[#6EE7B7]">
-                              в нарезке
-                            </span>
-                          )}
-                          {editable && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void run(() => api.deleteLiveMark(mark.id))
-                              }
-                              className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-[#E57373] transition disabled:opacity-0"
-                              title="Удалить метку"
-                            >
-                              ×
-                            </button>
-                          )}
-                        </span>
-                      ))}
+                      {marks.map((mark) => {
+                        const endSec = mark.clip_end_sec ?? mark.offset_sec;
+                        const startSec =
+                          mark.clip_start_sec ??
+                          (endSec == null
+                            ? null
+                            : Math.max(0, endSec - (session.clip_len || 0)));
+                        return (
+                          <span
+                            key={mark.id}
+                            className="group inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#09090B] border border-white/[0.08] text-[11px] text-slate-300 tabular-nums"
+                            title={`Клип ${fmtOffset(startSec)}–${fmtOffset(endSec)} · нажато ${fmtWall(mark.marked_at)}`}
+                          >
+                            <Scissors className="w-3 h-3 text-slate-500" />
+                            {fmtOffset(startSec)}–{fmtOffset(endSec)}
+                            {mark.status === "queued" && (
+                              <span className="text-[9px] text-[#6EE7B7]">
+                                в нарезке
+                              </span>
+                            )}
+                            {editable && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void run(() => api.deleteLiveMark(mark.id))
+                                }
+                                className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-[#E57373] transition disabled:opacity-0"
+                                title="Удалить метку"
+                              >
+                                ×
+                              </button>
+                            )}
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
 

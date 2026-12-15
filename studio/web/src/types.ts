@@ -454,6 +454,8 @@ export interface LiveMark {
   session_id: string;
   marked_at: string;
   offset_sec: number | null;
+  clip_start_sec?: number | null;
+  clip_end_sec?: number | null;
   note: string;
   status: string;
   created_at: string;

@@ -298,7 +298,7 @@ def create_session(
     db: StudioDB,
     url: str,
     clip_len: float = 60.0,
-    pre_roll: float = 10.0,
+    pre_roll: float = 0.0,
     config: dict | None = None,
 ) -> dict:
     meta = resolve_live(url)
@@ -387,10 +387,21 @@ def add_mark(
     return {"mark": mark, "session": session}
 
 
+def clip_window(offset_sec: float, clip_len: float) -> tuple[float, float]:
+    """Окно клипа для метки: последние ``clip_len`` секунд ДО нажатия хоткея.
+
+    Метка — это момент нажатия (конец клипа), а не его начало: стример жмёт
+    хоткей, когда событие уже произошло, и хочет получить предыдущие секунды.
+    """
+    length = max(5.0, float(clip_len))
+    end = max(0.0, float(offset_sec))
+    start = max(0.0, end - length)
+    return start, end
+
+
 def build_timecodes(
     marks: list[dict],
     clip_len: float,
-    pre_roll: float,
     duration: float | None = None,
 ) -> tuple[str, list[tuple[float, float]]]:
     intervals: list[tuple[float, float]] = []
@@ -399,12 +410,17 @@ def build_timecodes(
         offset = mark.get("offset_sec")
         if offset is None:
             continue
-        start = max(0.0, float(offset) - max(0.0, float(pre_roll)))
-        if duration and start >= float(duration) - 1.0:
-            continue
-        end = start + length
+        offset = max(0.0, float(offset))
         if duration:
-            end = min(end, float(duration))
+            # Метка далеко за пределами записи эфира — это не наш фрагмент.
+            # Небольшое превышение (стрим оборвался сразу после нажатия)
+            # допускаем и прижимаем клип к концу записи.
+            if offset > float(duration) + 30.0:
+                continue
+            end = min(offset, float(duration))
+            start = max(0.0, end - length)
+        else:
+            start, end = clip_window(offset, length)
         if end - start < 1.0:
             continue
         intervals.append((start, end))
@@ -443,8 +459,7 @@ def _vod_matches_session(entry: dict, session: dict, max_offset: float) -> bool:
         return abs((vod_start - started).total_seconds()) <= 1800
 
     duration = _entry_duration(entry)
-    clip_len = float(session.get("clip_len") or 60.0)
-    if duration > 0 and max_offset + clip_len > duration + 300:
+    if duration > 0 and max_offset > duration + 300:
         return False
     return True
 
@@ -522,7 +537,6 @@ def _finalize_session_locked(
     timecodes, intervals = build_timecodes(
         usable,
         float(session.get("clip_len") or 60.0),
-        float(session.get("pre_roll") or 0.0),
         duration=vod_len or None,
     )
     if not intervals:

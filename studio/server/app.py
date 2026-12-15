@@ -177,7 +177,7 @@ class StreamerCheckReq(BaseModel):
 class LiveSessionCreateReq(BaseModel):
     url: str
     clip_len: float = 60.0
-    pre_roll: float = 10.0
+    pre_roll: float = 0.0
     config: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -1967,6 +1967,14 @@ def create_app(
         sessions = studio_db.list_live_sessions()
         for session in sessions:
             marks = studio_db.list_live_marks(session["id"])
+            clip_len = float(session.get("clip_len") or 60.0)
+            for mark in marks:
+                if mark.get("offset_sec") is not None:
+                    start_sec, end_sec = live.clip_window(
+                        float(mark["offset_sec"]), clip_len
+                    )
+                    mark["clip_start_sec"] = start_sec
+                    mark["clip_end_sec"] = end_sec
             session["marks"] = marks
             session["marks_count"] = len(marks)
             if session.get("status") == "processing" and session.get("project_id"):
