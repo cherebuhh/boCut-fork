@@ -508,6 +508,11 @@ export const SettingsView: React.FC<Props> = ({ health, onHealthRefresh }) => {
                 .
               </div>
             )}
+
+            <div className="text-[10px] text-slate-500">
+              Установщик скачивается в data\updates и удаляется после установки.
+              Журнал обновлений: data\updates\update.log
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

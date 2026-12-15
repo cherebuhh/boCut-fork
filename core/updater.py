@@ -121,6 +121,65 @@ def _has_launcher(folder: Path) -> bool:
     return (folder / "boCut.vbs").is_file() or (folder / "START.bat").is_file()
 
 
+def updates_dir() -> Path:
+    """Папка, куда скачиваются установщики обновлений."""
+    return runtime.user_data_dir() / "updates"
+
+
+def update_log_path() -> Path:
+    """Журнал обновлений: data\\updates\\update.log."""
+    return updates_dir() / "update.log"
+
+
+def log_event(message: str) -> None:
+    """Дописывает строку в журнал обновлений, не мешая установке."""
+    try:
+        path = update_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {message}\n")
+    except OSError:
+        pass
+
+
+def cleanup_old_setups(keep: Path | None = None) -> None:
+    """Удаляет ранее скачанные установщики и недокачанные .part-файлы."""
+    folder = updates_dir()
+    if not folder.is_dir():
+        return
+    for item in folder.iterdir():
+        try:
+            if item.is_dir() or (keep is not None and item.name == keep.name):
+                continue
+            if item.suffix.lower() == ".exe" or item.name.endswith(".part"):
+                item.unlink()
+                log_event(f"удалён старый файл обновления: {item.name}")
+        except OSError:
+            pass
+
+
+def _powershell_exe() -> str:
+    """Полный путь к Windows PowerShell: PATH в pythonw может быть урезан."""
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = (
+        Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    if candidate.is_file():
+        return str(candidate)
+    return "powershell.exe"
+
+
+def _wait_for_file(path: Path, timeout: float) -> bool:
+    """Ждёт появления файла-маркера: так видно, что хелпер реально стартовал."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file():
+            return True
+        time.sleep(0.15)
+    return path.is_file()
+
+
 def install_root() -> Path | None:
     """Папка установки: рядом с app/ есть лаунчер.
 
@@ -279,7 +338,9 @@ class UpdateManager:
                 raise RuntimeError("В релизе нет установщика.")
             if self._thread is not None and self._thread.is_alive():
                 return self.snapshot()
-            dest = runtime.user_data_dir() / "updates" / asset["name"]
+            dest = updates_dir() / asset["name"]
+            cleanup_old_setups(keep=dest)
+            log_event(f"скачивание обновления: {dest.name}")
             self._state = "downloading"
             self._error = ""
             self._downloaded = 0
@@ -337,6 +398,7 @@ class UpdateManager:
             if dest.exists():
                 dest.unlink()
             part.replace(dest)
+            log_event(f"обновление скачано: {dest.name} ({dest.stat().st_size} байт)")
             with self._lock:
                 self._file = dest
                 self._state = "ready"
@@ -345,6 +407,7 @@ class UpdateManager:
                     self._total = dest.stat().st_size
                     self._downloaded = self._total
         except Exception as exc:  # noqa: BLE001
+            log_event(f"ошибка скачивания: {exc}")
             try:
                 if part.exists():
                     part.unlink()
@@ -366,25 +429,67 @@ class UpdateManager:
             raise RuntimeError("Обновление ещё не скачано.")
         root = install_root()
         if root is None:
-            raise RuntimeError("Автоустановка недоступна: рядом с приложением нет boCut.vbs или START.bat.")
-        helper = _write_install_script(setup, root)
+            raise RuntimeError(
+                "Автоустановка недоступна: рядом с приложением нет boCut.vbs или "
+                f"START.bat. Запусти установщик вручную: {setup}"
+            )
         flags = 0
         if sys.platform == "win32":
-            flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                str(helper),
-            ],
-            creationflags=flags,
-            close_fds=True,
-        )
+            # CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP.
+            # DETACHED_PROCESS здесь нельзя: PowerShell в таком режиме молча
+            # завершается, и обновление не запускается вовсе.
+            flags = 0x08000000 | 0x00000200
+        marker = Path(tempfile.gettempdir()) / f"bocut-update-{os.getpid()}.started"
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+        log_event(f"--- обновление {setup.name}: старт (папка {root}) ---")
+
+        started = False
+        helper = _write_install_script(setup, root, marker)
+        try:
+            subprocess.Popen(
+                [
+                    _powershell_exe(),
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    str(helper),
+                ],
+                creationflags=flags,
+                close_fds=True,
+            )
+            started = _wait_for_file(marker, 10.0)
+            log_event(f"powershell-хелпер: запущен={started} ({helper.name})")
+        except OSError as exc:
+            log_event(f"powershell-хелпер не запустился: {exc}")
+
+        if not started:
+            # Запасной путь: cmd.exe не зависит от ExecutionPolicy.
+            cmd_helper = _write_cmd_helper(setup, root, marker)
+            try:
+                subprocess.Popen(
+                    ["cmd.exe", "/c", str(cmd_helper)],
+                    creationflags=flags,
+                    close_fds=True,
+                )
+                started = _wait_for_file(marker, 10.0)
+                log_event(f"cmd-хелпер: запущен={started} ({cmd_helper.name})")
+            except OSError as exc:
+                log_event(f"cmd-хелпер не запустился: {exc}")
+
+        if not started:
+            log_event("автоустановка отменена: хелпер не стартовал")
+            raise RuntimeError(
+                "Не удалось запустить установку автоматически. "
+                f"Приложение осталось открытым — закрой его и запусти установщик "
+                f"вручную: {setup}"
+            )
+
         self._set_state("installing")
         threading.Timer(1.5, lambda: os._exit(0)).start()
         return {"ok": True, "message": "Приложение закроется, установит обновление и запустится снова."}
@@ -394,9 +499,9 @@ def _ps_quote(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _write_install_script(setup: Path, root: Path) -> Path:
+def _write_install_script(setup: Path, root: Path, marker: Path) -> Path:
     log_path = Path(tempfile.gettempdir()) / "bocut-update-install.log"
-    helper_log = Path(tempfile.gettempdir()) / "bocut-update-helper.log"
+    app_log = update_log_path()
     vbs = root / "boCut.vbs"
     start_bat = root / "START.bat"
     lines = [
@@ -405,27 +510,84 @@ def _write_install_script(setup: Path, root: Path) -> Path:
         f"$setup = {_ps_quote(str(setup))}",
         f"$root = {_ps_quote(str(root))}",
         f"$log = {_ps_quote(str(log_path))}",
-        f"$helperLog = {_ps_quote(str(helper_log))}",
-        "Start-Transcript -Path $helperLog -Force | Out-Null",
+        f"$appLog = {_ps_quote(str(app_log))}",
+        f"$marker = {_ps_quote(str(marker))}",
+        "function Log([string]$msg) {",
+        "  try {",
+        "    $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' helper: ' + $msg",
+        "    Add-Content -LiteralPath $appLog -Value $line -Encoding UTF8",
+        "  } catch { }",
+        "}",
+        # Маркер пишем до всего остального: по нему приложение понимает,
+        # что PowerShell реально стартовал (а не убит политикой запуска).
+        "try { Set-Content -LiteralPath $marker -Value 'started' -Encoding ASCII } catch { }",
         "try {",
-        "  while (Get-Process -Id $appPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 400 }",
-        "  Start-Sleep -Seconds 2",
-        "  $args = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/RESTARTAPPLICATIONS',('/DIR=' + $root),('/LOG=' + $log))",
-        "  $proc = Start-Process -FilePath $setup -ArgumentList $args -Wait -PassThru",
-        "  if ($proc.ExitCode -ne 0) { throw \"Установщик завершился с кодом $($proc.ExitCode)\" }",
-        f"  if (Test-Path {_ps_quote(str(vbs))}) {{",
-        f"    Start-Process -FilePath (Join-Path $env:WINDIR 'System32\\wscript.exe') -ArgumentList ('\"' + {_ps_quote(str(vbs))} + '\"')",
-        f"  }} elseif (Test-Path {_ps_quote(str(start_bat))}) {{",
-        f"    Start-Process -FilePath {_ps_quote(str(start_bat))} -WorkingDirectory $root",
+        "  Log ('ожидание закрытия приложения, pid ' + $appPid)",
+        "  $deadline = (Get-Date).AddSeconds(180)",
+        "  while (Get-Process -Id $appPid -ErrorAction SilentlyContinue) {",
+        "    if ((Get-Date) -gt $deadline) { Log 'приложение не закрылось за 180 с — продолжаем установку'; break }",
+        "    Start-Sleep -Milliseconds 300",
         "  }",
+        "  Start-Sleep -Seconds 2",
+        "  $argLine = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /DIR=\"' + $root + '\" /LOG=\"' + $log + '\"'",
+        "  Log ('запуск установщика: ' + $setup)",
+        "  $proc = Start-Process -FilePath $setup -ArgumentList $argLine -Wait -PassThru",
+        "  Log ('установщик завершился с кодом ' + $proc.ExitCode)",
+        "  if ($proc.ExitCode -ne 0) { throw ('установщик вернул код ' + $proc.ExitCode) }",
         "  Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue",
+        "  Log 'установка успешна'",
         "} catch {",
-        "  $_ | Out-String | Add-Content -Path $helperLog -Encoding UTF8",
+        "  Log ('ОШИБКА: ' + ($_ | Out-String).Trim())",
         "} finally {",
-        "  Stop-Transcript | Out-Null",
+        # Перезапускаем приложение и при ошибке: иначе пользователь остаётся
+        # с закрытой программой и без объяснений.
+        "  Log 'перезапуск приложения'",
+        "  try {",
+        f"    if (Test-Path {_ps_quote(str(vbs))}) {{",
+        f"      Start-Process -FilePath (Join-Path $env:WINDIR 'System32\\wscript.exe') -ArgumentList ('\"' + {_ps_quote(str(vbs))} + '\"')",
+        f"    }} elseif (Test-Path {_ps_quote(str(start_bat))}) {{",
+        f"      Start-Process -FilePath {_ps_quote(str(start_bat))} -WorkingDirectory $root",
+        "    }",
+        "  } catch { }",
         "  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
         "}",
     ]
     helper = Path(tempfile.gettempdir()) / f"bocut-update-{os.getpid()}.ps1"
     helper.write_text("\ufeff" + "\r\n".join(lines) + "\r\n", encoding="utf-8")
+    return helper
+
+
+def _cmd_quote(value: str) -> str:
+    """Кавычки для cmd-скрипта: экранируем проценты и обрамляем."""
+    return '"' + str(value).replace("%", "%%") + '"'
+
+
+def _write_cmd_helper(setup: Path, root: Path, marker: Path) -> Path:
+    """Запасной хелпер на cmd: работает даже при запрете PowerShell-скриптов."""
+    log_path = Path(tempfile.gettempdir()) / "bocut-update-install.log"
+    vbs = root / "boCut.vbs"
+    start_bat = root / "START.bat"
+    lines = [
+        "@echo off",
+        "setlocal",
+        f"echo started> {_cmd_quote(str(marker))}",
+        ":wait",
+        f"tasklist /FI \"PID eq {os.getpid()}\" 2>nul | find \"{os.getpid()}\" >nul",
+        "if errorlevel 1 goto ready",
+        "timeout /t 1 /nobreak >nul",
+        "goto wait",
+        ":ready",
+        "timeout /t 2 /nobreak >nul",
+        f"start \"\" /wait {_cmd_quote(str(setup))} /VERYSILENT /SUPPRESSMSGBOXES "
+        f"/NORESTART /DIR={_cmd_quote(str(root))} /LOG={_cmd_quote(str(log_path))}",
+        "set \"RC=%ERRORLEVEL%\"",
+        f"if exist {_cmd_quote(str(vbs))} start \"\" wscript.exe {_cmd_quote(str(vbs))}",
+        f"if not exist {_cmd_quote(str(vbs))} if exist {_cmd_quote(str(start_bat))} "
+        f"start \"\" {_cmd_quote(str(start_bat))}",
+        "if not \"%RC%\"==\"0\" exit /b %RC%",
+        f"del /f /q {_cmd_quote(str(setup))} >nul 2>&1",
+        "exit /b 0",
+    ]
+    helper = Path(tempfile.gettempdir()) / f"bocut-update-{os.getpid()}.cmd"
+    helper.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
     return helper
